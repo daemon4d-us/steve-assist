@@ -111,6 +111,19 @@ What would raise the score:
 
 In one line: Token Factory is the easy, fast way to put an NVIDIA model behind an app; the model's reliability is something you engineer around, and the platform makes that engineering cheap because the turns are so fast.
 
+**The inference experience itself: 9/10.** There were no prior Nemotron deployments to compare against, so the comparison is with the other hosted provider this codebase uses, Anthropic's API, measured side by side on the same VM, prompts and hour:
+
+| Aspect | Token Factory (Nemotron) | Anthropic API (Claude 5.5), same code path |
+| --- | --- | --- |
+| Integration effort | Base URL and key on the existing OpenAI-compatible provider | Dedicated Messages-API adapter |
+| Model-stage latency, median turn | 0.5 s | 2.1 s |
+| Greeting model call | 0.26 s | 0.8–1.9 s |
+| Reliability during the hackathon | 0 errors in ~15 runs / ~40 tool calls | 0 errors; one early hang-up by the model |
+| Region | Same region as the VM | External to Nebius |
+| Gotchas | `enable_thinking` must be off for voice; stray `</think>` | None hit |
+
+Nothing about running the inference got in the way: no quota dance, no cold starts, no SDK, latency flat across the day, and regional co-location that a third-party API cannot offer. What keeps it from a 10: the thinking-mode default is a trap for voice use and is not flagged anywhere obvious, and the model's own rough edges are part of the experience even though they are NVIDIA's rather than Nebius's.
+
 ## Approach
 
 Nemotron is used out of the box: no fine-tuning, no custom weights. Reliability came from three layers, most important first.
