@@ -95,6 +95,22 @@ Token Factory gave us a 120B NVIDIA model at 0.5 s per turn through an OpenAI-co
 
 Not used: Object Storage (the two buckets belong to other projects), managed Kubernetes, managed Postgres. Firestore on GCP remains the datastore for callers, sessions and memories, and GCP Secret Manager holds a few secrets, so the split is Nebius for compute and inference, GCP for data.
 
+## Would we recommend it?
+
+8/10 overall, split the way the evidence splits: 9 for Token Factory as a place to run a model, 7 for Nemotron specifically.
+
+**Token Factory: 9.** Integration was a base URL and a key against an OpenAI-compatible endpoint; the regional endpoint gave a 120B model at 0.5 s per turn; it honoured the one non-standard knob the project needed (`enable_thinking`); and across ~15 full call runs and ~40 tool calls there was not a single rate limit, timeout or availability hiccup. ElevenLabs permissions, calendar scheduling and Firestore caused more friction during the build than Token Factory did.
+
+**Nemotron on it: 7, with a qualifier.** For a latency-sensitive, cost-aware product where the hard rules can live in code (this project's case) it is a very good choice; the speed advantage over Claude 5.5 was 4× at the model stage and audible on the phone. For a team that expects to hand the model a prose rulebook and have it followed, or needs unsupervised date arithmetic or multi-step planning, the 4/10 rule adherence and the run-to-run variance are real, and the fix is engineering work rather than a prompt tweak.
+
+What would raise the score:
+
+- A documented thinking-off default or a voice/latency preset, since every new voice developer will hit the empty-reply problem on day one.
+- Better tool-result grounding in the model itself (the "no Saturday slots" read as "nothing free Friday" class of error); an NVIDIA ask more than a Nebius one.
+- The Nemotron variants (Nano, Super, Ultra) side by side on the same endpoint with published latency figures, so the size choice is data rather than inference from a model name.
+
+In one line: Token Factory is the easy, fast way to put an NVIDIA model behind an app; the model's reliability is something you engineer around, and the platform makes that engineering cheap because the turns are so fast.
+
 ## Approach
 
 Nemotron is used out of the box: no fine-tuning, no custom weights. Reliability came from three layers, most important first.
