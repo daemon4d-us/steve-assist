@@ -179,3 +179,13 @@ Three specific lessons:
 - Instrument the pipeline. Per-stage timings in the server log (`setup_ms`, `llm_ms`, `tts_ms`) showed the greeting was slow because of sequential database reads, not the model, and turned a guess into a one-line fix.
 
 **Next.** Trim tool-turn context (4–7k tokens today) and reply length to bring tool-calling turns under 2 s; compare Nemotron variants on the same scenarios now that the model is a per-call profile setting; run the suite over a real Twilio leg to measure the PSTN share of the latency.
+
+## To the Nemotron team
+
+Three things, in order of how much they would have changed this build. The model is already fast and knows enough for this job; what it needs is to be more literal.
+
+1. **Faithfulness to tool results.** The model called the tools correctly almost every time, then occasionally misread what came back: an empty Saturday slot list became "Jeremy has nothing free Friday"; a `status: booked` result became "just to confirm, shall I book?"; a weekday rejection was reported as unavailability. A model that treats tool output as ground truth, including the `next_step` sentence handed to it, would let a voice agent drop half its server-side guards. If one new eval is published, it should measure tool-result grounding rather than tool-call formatting, which is already solved.
+2. **Rules in the system prompt as hard constraints.** "Never book without reading back", "never use markdown" and "email is optional" were each ignored in roughly one run in five; Claude 5.5 followed all of them out of the box on the same prompt. Closing that gap, even only for negative constraints, would raise the 6/10 to an 8 without touching latency.
+3. **A clean thinking-off mode.** With `enable_thinking=false` the model still sometimes opens with its plan and a lone `</think>`, which reached the caller's ear until it was stripped. For speech, "no reasoning in the output" has to be absolute, and documented as the default for conversational use.
+
+Behind those: date arithmetic (a weekday-to-date list in the prompt did not prevent Saturday being asked for as Friday), run-to-run consistency (four clean passes, then two new failure modes), and a Nano-class variant with Super's tool-call quality, because 350 ms per turn already feels good on a phone and 150 ms would feel like a person. Not needed for this job: more top-end speed, longer context, or more knowledge.
