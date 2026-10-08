@@ -124,6 +124,30 @@ In one line: Token Factory is the easy, fast way to put an NVIDIA model behind a
 
 Nothing about running the inference got in the way: no quota dance, no cold starts, no SDK, latency flat across the day, and regional co-location that a third-party API cannot offer. What keeps it from a 10: the thinking-mode default is a trap for voice use and is not flagged anywhere obvious, and the model's own rough edges are part of the experience even though they are NVIDIA's rather than Nebius's.
 
+## What would have made it more effective
+
+Two items would have changed the outcome most: prefix caching (latency on tool turns) and a thinking-mode preset (time lost to a silent failure). Everything else was worked around. Grounded in what cost time or latency during the build, in priority order.
+
+**Token Factory**
+
+1. A voice/low-latency preset, or a prominent note about thinking mode. Nemotron 3 with default thinking spends the whole `max_tokens` on `reasoning_content` and returns empty text; this was found by debugging silent calls, not from docs. A documented `enable_thinking=false` default for chat use, or a latency profile on the endpoint, saves every voice developer a day.
+2. Prompt/prefix caching. Every turn resends a 2–7k-token system prompt plus history; the model stage grew from 350 ms to 700–2400 ms as context grew on tool turns. Caching the stable prefix (persona, date list, tool definitions) is the largest latency lever left.
+3. Published per-model, per-region latency figures (time to first token, tokens per second). Super was chosen over Nano and Ultra by inference from the name; numbers would have made it a decision.
+4. Per-key usage and latency dashboard or request logs. `llm_ms` was instrumented in the application; server-side latency and token counts per request on the Nebius side would separate network from inference and catch regressions.
+5. Stricter tool-use controls: `tool_choice` to force or forbid a tool for a turn, and a strict JSON-schema mode for arguments. The two-phase booking and weekday guards were built in application code; `tool_choice: required` after a `needs_confirmation` result would have made part of that unnecessary.
+
+**The model (NVIDIA's side, but it shapes the experience)**
+
+6. Tool-result grounding. "No Saturday slots" was read as "nothing free Friday"; a `booked` result was read as still pending. Faithfulness to tool outputs would remove a whole class of guards.
+7. Date arithmetic and prose-rule adherence, the two 4/10 dimensions. A weekday-to-date list in the prompt did not stop Saturday being asked for as Friday.
+
+**Platform around it**
+
+8. In-region speech services. The real-time path runs Nemotron on Nebius, but STT (Deepgram) and TTS (ElevenLabs, ~0.44 s per turn) are external. In-region STT/TTS would cut 300–500 ms per turn and keep the whole audio loop on one cloud.
+9. Managed secrets and a document store on Nebius. Secrets and the datastore (callers, sessions, memories) stayed on GCP Secret Manager and Firestore because there was no equivalent to move to in the time available.
+10. One-command environment from the repo. The VM was created with cloud-init through the API; a first-class instance template or Terraform module carrying the compose stack would make the next project's environment reproducible in minutes.
+11. A hackathon test budget or sandbox key scoped to Token Factory, so experiments such as the Opus/Sonnet comparison do not share a key with the deployment.
+
 ## Approach
 
 Nemotron is used out of the box: no fine-tuning, no custom weights. Reliability came from three layers, most important first.
