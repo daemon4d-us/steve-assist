@@ -47,7 +47,9 @@ verify() {
   local code
   code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$STEVE_URL/incoming-call" -d 'From=%2B1&CallSid=CAprobe' || echo 000)
   printf '%-40s %s\n' "$STEVE_URL/incoming-call" "$code"
-  [ "$code" = "200" ] || { echo "!! webhook not healthy" >&2; return 1; }
+  # The probe is unsigned, so a healthy server answers 403: it is up and it
+  # rejects webhooks that Twilio did not sign.
+  [ "$code" = "403" ] || { echo "!! webhook not healthy (expected 403 for an unsigned probe)" >&2; return 1; }
   code=$(curl -sS -o /dev/null -w '%{http_code}' "$DASHBOARD_URL/" || echo 000)
   printf '%-40s %s\n' "$DASHBOARD_URL/" "$code"
   [ "$code" = "200" ] || { echo "!! dashboard not healthy" >&2; return 1; }
