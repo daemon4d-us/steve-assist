@@ -6,6 +6,8 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::handlers::auth::OrgContext;
+use crate::services::tokens::{Claims, OAUTH_STATE_TTL_SECS};
 use crate::services::{db, elevenlabs, google_calendar};
 use crate::state::AppState;
 
@@ -22,15 +24,11 @@ pub struct SessionSummary {
     pub summary: Option<String>,
 }
 
-pub async fn list_sessions(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<Vec<SessionSummary>>, StatusCode> {
-    let sessions = db::list_sessions(&state.firestore_db, 50)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to list sessions: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+pub async fn list_sessions(ctx: OrgContext) -> Result<Json<Vec<SessionSummary>>, StatusCode> {
+    let sessions = db::list_sessions(&ctx.db, 50).await.map_err(|e| {
+        tracing::error!("Failed to list sessions: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     let summaries = sessions
         .into_iter()
@@ -59,10 +57,8 @@ pub struct ProfileListItem {
     pub voice_id: Option<String>,
 }
 
-pub async fn list_profiles(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<Vec<ProfileListItem>>, StatusCode> {
-    let profiles = db::list_profiles(&state.firestore_db).await.map_err(|e| {
+pub async fn list_profiles(ctx: OrgContext) -> Result<Json<Vec<ProfileListItem>>, StatusCode> {
+    let profiles = db::list_profiles(&ctx.db).await.map_err(|e| {
         tracing::error!("Failed to list profiles: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
@@ -82,10 +78,10 @@ pub async fn list_profiles(
 }
 
 pub async fn get_profile(
-    State(state): State<Arc<AppState>>,
-    Path(profile_id): Path<String>,
+    ctx: OrgContext,
+    Path((_, profile_id)): Path<(String, String)>,
 ) -> Result<Json<db::AgentProfile>, StatusCode> {
-    let profile = db::get_agent_profile(&state.firestore_db, &profile_id)
+    let profile = db::get_agent_profile(&ctx.db, &profile_id)
         .await
         .map_err(|e| {
             tracing::error!("Failed to get profile: {e}");
@@ -97,8 +93,8 @@ pub async fn get_profile(
 }
 
 pub async fn update_profile(
-    State(state): State<Arc<AppState>>,
-    Path(profile_id): Path<String>,
+    ctx: OrgContext,
+    Path((_, profile_id)): Path<(String, String)>,
     Json(mut profile): Json<db::AgentProfile>,
 ) -> Result<StatusCode, StatusCode> {
     profile.agent_name = profile.agent_name.trim().to_string();
@@ -106,7 +102,7 @@ pub async fn update_profile(
         .voice_id
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
-    db::update_profile(&state.firestore_db, &profile_id, &profile)
+    db::update_profile(&ctx.db, &profile_id, &profile)
         .await
         .map_err(|e| {
             tracing::error!("Failed to update profile: {e}");
@@ -114,6 +110,70 @@ pub async fn update_profile(
         })?;
 
     Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+pub struct CreateProfileRequest {
+    pub id: String,
+    /// Existing profile to copy; the organization's template when absent.
+    pub copy_from: Option<String>,
+}
+
+pub async fn create_profile(
+    State(state): State<Arc<AppState>>,
+    ctx: OrgContext,
+    Json(req): Json<CreateProfileRequest>,
+) -> Result<StatusCode, StatusCode> {
+    let id = req.id.trim();
+    if !db::is_valid_id(id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let internal = |e: db::DbError| {
+        tracing::error!("Failed to create profile: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    if db::get_agent_profile(&ctx.db, id)
+        .await
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    let profile = match req.copy_from.as_deref().filter(|s| !s.is_empty()) {
+        Some(source) => db::get_agent_profile(&ctx.db, source)
+            .await
+            .map_err(internal)?
+            .ok_or(StatusCode::NOT_FOUND)?,
+        None => {
+            let org_name = db::get_org(ctx.db.global(), &ctx.org_id)
+                .await
+                .map_err(internal)?
+                .map(|o| o.name)
+                .unwrap_or_default();
+            state.template_profile(&org_name)
+        }
+    };
+    db::update_profile(&ctx.db, id, &profile)
+        .await
+        .map_err(internal)?;
+    Ok(StatusCode::CREATED)
+}
+
+pub async fn delete_profile(
+    ctx: OrgContext,
+    Path((_, profile_id)): Path<(String, String)>,
+) -> Result<StatusCode, StatusCode> {
+    // Calls fall back to the default profile, so it has to stay.
+    if profile_id == db::DEFAULT_PROFILE_ID {
+        return Err(StatusCode::CONFLICT);
+    }
+    db::delete_profile(&ctx.db, &profile_id)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to delete profile: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // --- Voices API ---
@@ -157,21 +217,17 @@ pub struct CreateAssignmentResponse {
     pub id: String,
 }
 
-pub async fn list_assignments(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<Vec<db::Assignment>>, StatusCode> {
-    let assignments = db::list_assignments(&state.firestore_db, 50)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to list assignments: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+pub async fn list_assignments(ctx: OrgContext) -> Result<Json<Vec<db::Assignment>>, StatusCode> {
+    let assignments = db::list_assignments(&ctx.db, 50).await.map_err(|e| {
+        tracing::error!("Failed to list assignments: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     Ok(Json(assignments))
 }
 
 pub async fn create_assignment(
-    State(state): State<Arc<AppState>>,
+    ctx: OrgContext,
     Json(req): Json<CreateAssignmentRequest>,
 ) -> Result<(StatusCode, Json<CreateAssignmentResponse>), StatusCode> {
     let contacts = req
@@ -198,7 +254,7 @@ pub async fn create_assignment(
         contacts,
     };
 
-    let id = db::create_assignment(&state.firestore_db, &assignment)
+    let id = db::create_assignment(&ctx.db, &assignment)
         .await
         .map_err(|e| {
             tracing::error!("Failed to create assignment: {e}");
@@ -209,10 +265,10 @@ pub async fn create_assignment(
 }
 
 pub async fn get_assignment(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    ctx: OrgContext,
+    Path((_, id)): Path<(String, String)>,
 ) -> Result<Json<db::Assignment>, StatusCode> {
-    let assignment = db::get_assignment(&state.firestore_db, &id)
+    let assignment = db::get_assignment(&ctx.db, &id)
         .await
         .map_err(|e| {
             tracing::error!("Failed to get assignment: {e}");
@@ -224,11 +280,11 @@ pub async fn get_assignment(
 }
 
 pub async fn update_assignment(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    ctx: OrgContext,
+    Path((_, id)): Path<(String, String)>,
     Json(assignment): Json<db::Assignment>,
 ) -> Result<StatusCode, StatusCode> {
-    db::update_assignment(&state.firestore_db, &id, &assignment)
+    db::update_assignment(&ctx.db, &id, &assignment)
         .await
         .map_err(|e| {
             tracing::error!("Failed to update assignment: {e}");
@@ -239,30 +295,24 @@ pub async fn update_assignment(
 }
 
 pub async fn delete_assignment(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
+    ctx: OrgContext,
+    Path((_, id)): Path<(String, String)>,
 ) -> Result<StatusCode, StatusCode> {
-    db::delete_assignment(&state.firestore_db, &id)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to delete assignment: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    db::delete_assignment(&ctx.db, &id).await.map_err(|e| {
+        tracing::error!("Failed to delete assignment: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     Ok(StatusCode::OK)
 }
 
 // --- Bot call groups API ---
 
-pub async fn list_bot_groups(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<Vec<db::BotCallGroup>>, StatusCode> {
-    let groups = db::list_bot_groups(&state.firestore_db)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to list bot groups: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+pub async fn list_bot_groups(ctx: OrgContext) -> Result<Json<Vec<db::BotCallGroup>>, StatusCode> {
+    let groups = db::list_bot_groups(&ctx.db).await.map_err(|e| {
+        tracing::error!("Failed to list bot groups: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     Ok(Json(groups))
 }
@@ -287,6 +337,7 @@ pub struct CalendarConfigStatus {
 
 pub async fn list_calendar_status(
     State(state): State<Arc<AppState>>,
+    ctx: OrgContext,
 ) -> Result<Json<CalendarConfigStatus>, StatusCode> {
     let Some(cfg) = state.google_oauth.as_ref() else {
         return Ok(Json(CalendarConfigStatus {
@@ -295,12 +346,10 @@ pub async fn list_calendar_status(
         }));
     };
 
-    let tokens = db::list_calendar_tokens(&state.firestore_db)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to list calendar tokens: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    let tokens = db::list_calendar_tokens(&ctx.db).await.map_err(|e| {
+        tracing::error!("Failed to list calendar tokens: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     let mut accounts = Vec::with_capacity(tokens.len());
     for t in tokens {
@@ -342,14 +391,21 @@ pub struct CalendarReauthResponse {
 
 pub async fn calendar_reauth_url(
     State(state): State<Arc<AppState>>,
+    ctx: OrgContext,
     Json(req): Json<CalendarReauthRequest>,
 ) -> Result<Json<CalendarReauthResponse>, StatusCode> {
     let Some(cfg) = state.google_oauth.as_ref() else {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
-    if req.label.is_empty() {
+    ctx.require_owner()?;
+    if !db::is_valid_id(&req.label) {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let oauth_state = state.signer.sign(&Claims::OauthState {
+        org_id: ctx.org_id.clone(),
+        label: req.label.clone(),
+        exp: Utc::now().timestamp() + OAUTH_STATE_TTL_SECS,
+    });
 
     let url = url::Url::parse_with_params(
         "https://accounts.google.com/o/oauth2/v2/auth",
@@ -360,7 +416,7 @@ pub async fn calendar_reauth_url(
             ("scope", google_calendar::SCOPES),
             ("access_type", "offline"),
             ("prompt", "consent"),
-            ("state", req.label.as_str()),
+            ("state", oauth_state.as_str()),
         ],
     )
     .map_err(|e| {

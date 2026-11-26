@@ -1,220 +1,147 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { LoginButton } from "./components/LoginButton";
-import { SessionsTable } from "./components/SessionsTable";
-import { ProfilesList } from "./components/ProfilesList";
-import { ProfileEditor } from "./components/ProfileEditor";
-import { AssignmentsList } from "./components/AssignmentsList";
-import { AssignmentEditor } from "./components/AssignmentEditor";
-import { BotGroupsList } from "./components/BotGroupsList";
-import { CalendarStatusBanner } from "./components/CalendarStatusBanner";
-import { useSessions } from "./hooks/useSessions";
-import { useProfiles } from "./hooks/useProfiles";
-import { useVoices } from "./hooks/useVoices";
-import { useAssignments } from "./hooks/useAssignments";
-import { useBotGroups } from "./hooks/useBotGroups";
-import { useCalendarStatus } from "./hooks/useCalendarStatus";
+import { Dashboard } from "./Dashboard";
+import { Onboarding } from "./components/Onboarding";
+import { apiRequest, HttpError, setCurrentOrg } from "./api";
+import type { Me } from "./api";
 
-declare global {
-  interface Window {
-    google?: {
-      accounts: {
-        oauth2: {
-          initTokenClient(config: {
-            client_id: string;
-            scope: string;
-            prompt?: string;
-            callback: (response: { access_token?: string; error?: string }) => void;
-          }): { requestAccessToken(opts?: { prompt?: string }): void };
-        };
-      };
-    };
-  }
+const ORG_KEY = "current_org";
+
+/** The invite token from an invite link (`/?invite=<token>`), if any. */
+function inviteFromUrl(): string | null {
+  return new URLSearchParams(window.location.search).get("invite");
 }
 
-type Tab = "sessions" | "profiles" | "assignments" | "bots";
-const VALID_TABS: Tab[] = ["sessions", "profiles", "assignments", "bots"];
-
-function getTabFromHash(): Tab {
-  const hash = window.location.hash.replace("#", "");
-  return VALID_TABS.includes(hash as Tab) ? (hash as Tab) : "sessions";
+function clearInviteFromUrl() {
+  const url = new URL(window.location.href);
+  url.searchParams.delete("invite");
+  window.history.replaceState(null, "", url.toString());
 }
 
 export default function App() {
   const [token, setToken] = useState<string | null>(
     localStorage.getItem("google_token")
   );
-  const [tab, setTab] = useState<Tab>(getTabFromHash);
-  const [editingProfile, setEditingProfile] = useState<string | null>(null);
-  const [editingAssignment, setEditingAssignment] = useState<string | null | "new">(null);
+  const [me, setMe] = useState<Me | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [orgId, setOrgId] = useState<string | null>(
+    localStorage.getItem(ORG_KEY)
+  );
+  const [invite, setInvite] = useState<string | null>(inviteFromUrl);
 
-  const switchTab = useCallback((t: Tab) => {
-    setTab(t);
-    setEditingProfile(null);
-    setEditingAssignment(null);
-    window.location.hash = t;
-  }, []);
-
-  useEffect(() => {
-    const onHashChange = () => setTab(getTabFromHash());
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
-  }, []);
-
-  const { sessions, loading: sessionsLoading, error: sessionsError } = useSessions(token);
-  const { profiles, loading: profilesLoading, error: profilesError } = useProfiles(token);
-  const { voices } = useVoices(token);
-  const { assignments, loading: assignmentsLoading, error: assignmentsError } = useAssignments(token);
-  const { groups: botGroups, loading: botsLoading, error: botsError } = useBotGroups(token);
-  const {
-    status: calendarStatus,
-    loading: calendarLoading,
-    error: calendarError,
-    refresh: refreshCalendar,
-    reauth: reauthCalendar,
-  } = useCalendarStatus(token);
-
-  const refreshingRef = useRef(false);
-
-  useEffect(() => {
-    const has401 = [sessionsError, profilesError, assignmentsError, botsError].some(
-      (e) => e?.includes("401")
-    );
-    if (!has401 || refreshingRef.current) return;
-
-    // The GSI script may not have finished loading yet. If so, just logout —
-    // the LoginButton flow (via @react-oauth/google) waits for the script.
-    if (!window.google?.accounts?.oauth2) {
-      handleLogout();
-      return;
-    }
-
-    refreshingRef.current = true;
-
-    const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID || "";
-    const tokenClient = window.google.accounts.oauth2.initTokenClient({
-      client_id: clientId,
-      scope: "email profile",
-      prompt: "",
-      callback: (response) => {
-        refreshingRef.current = false;
-        if (response.access_token) {
-          handleLogin(response.access_token);
-        } else {
-          handleLogout();
-        }
-      },
-    });
-    tokenClient.requestAccessToken({ prompt: "" });
-  }, [sessionsError, profilesError, assignmentsError, botsError]);
-
-  function handleLogin(accessToken: string) {
+  const handleLogin = useCallback((accessToken: string) => {
     localStorage.setItem("google_token", accessToken);
     setToken(accessToken);
-  }
+  }, []);
 
-  function handleLogout() {
+  const handleLogout = useCallback(() => {
     localStorage.removeItem("google_token");
     setToken(null);
-  }
+    setMe(null);
+  }, []);
+
+  const selectOrg = useCallback((id: string) => {
+    localStorage.setItem(ORG_KEY, id);
+    setOrgId(id);
+  }, []);
+
+  // Load the account whenever the token changes or a reload is requested.
+  const [reloadTick, setReloadTick] = useState(0);
+  const reloadMe = useCallback(() => {
+    setMe(null);
+    setError(null);
+    setReloadTick((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    apiRequest<Me>(token, "/api/me")
+      .then((result) => {
+        if (cancelled) return;
+        setMe(result);
+        setError(null);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        if (e instanceof HttpError && e.status === 401) {
+          handleLogout();
+        } else {
+          setError(e instanceof Error ? e.message : "Unknown error");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token, reloadTick, handleLogout]);
 
   if (!token) {
     return <LoginButton onLogin={handleLogin} />;
   }
 
-  const tabs: { key: Tab; label: string }[] = [
-    { key: "sessions", label: "Call Sessions" },
-    { key: "profiles", label: "Agent Profiles" },
-    { key: "assignments", label: "Assignments" },
-    { key: "bots", label: "Bot Calls" },
-  ];
+  if (error) {
+    return (
+      <Centered>
+        <p className="mb-4 text-red-600">Could not load your account: {error}</p>
+        <button onClick={reloadMe} className="text-blue-600 hover:underline cursor-pointer">
+          Try again
+        </button>
+      </Centered>
+    );
+  }
+
+  if (!me) {
+    return (
+      <Centered>
+        <p className="text-gray-500">Loading…</p>
+      </Centered>
+    );
+  }
+
+  // An invite link, or an account that belongs to no organization yet.
+  if (invite || me.orgs.length === 0) {
+    return (
+      <Onboarding
+        token={token}
+        me={me}
+        inviteToken={invite}
+        onJoined={(id) => {
+          clearInviteFromUrl();
+          setInvite(null);
+          selectOrg(id);
+          reloadMe();
+        }}
+        onDismissInvite={() => {
+          clearInviteFromUrl();
+          setInvite(null);
+        }}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  // The remembered organization, if the user is still in it; else the first.
+  const activeOrg = me.orgs.find((o) => o.id === orgId) ?? me.orgs[0];
+  setCurrentOrg(activeOrg.id);
 
   return (
-    <div className="min-h-screen bg-gray-50">
-      <header className="bg-white shadow-sm">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
-          <h1 className="text-xl font-semibold text-gray-800">
-            Steve Assist Dashboard
-          </h1>
-          <button
-            onClick={handleLogout}
-            className="text-sm text-gray-500 hover:text-gray-700 cursor-pointer"
-          >
-            Sign out
-          </button>
-        </div>
-        <div className="mx-auto max-w-7xl px-6">
-          <nav className="flex gap-6 border-b border-gray-200">
-            {tabs.map((t) => (
-              <button
-                key={t.key}
-                onClick={() => switchTab(t.key)}
-                className={`cursor-pointer border-b-2 pb-3 text-sm font-medium transition-colors ${
-                  tab === t.key
-                    ? "border-blue-600 text-blue-600"
-                    : "border-transparent text-gray-500 hover:text-gray-700"
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </nav>
-        </div>
-      </header>
-      <CalendarStatusBanner
-        status={calendarStatus}
-        loading={calendarLoading}
-        error={calendarError}
-        onReauth={reauthCalendar}
-        onRefresh={refreshCalendar}
-      />
-      <main className="mx-auto max-w-7xl px-6 py-8">
-        {tab === "sessions" && (
-          <SessionsTable sessions={sessions} loading={sessionsLoading} error={sessionsError} />
-        )}
+    <Dashboard
+      key={activeOrg.id}
+      token={token}
+      email={me.email}
+      orgs={me.orgs}
+      orgId={activeOrg.id}
+      onSwitchOrg={selectOrg}
+      onLogin={handleLogin}
+      onLogout={handleLogout}
+    />
+  );
+}
 
-        {tab === "profiles" && !editingProfile && (
-          <ProfilesList
-            profiles={profiles}
-            loading={profilesLoading}
-            error={profilesError}
-            voices={voices}
-            onSelect={setEditingProfile}
-          />
-        )}
-        {tab === "profiles" && editingProfile && (
-          <ProfileEditor
-            token={token}
-            profileId={editingProfile}
-            onBack={() => setEditingProfile(null)}
-          />
-        )}
-
-        {tab === "assignments" && !editingAssignment && (
-          <AssignmentsList
-            assignments={assignments}
-            loading={assignmentsLoading}
-            error={assignmentsError}
-            onSelect={(id) => setEditingAssignment(id)}
-            onNew={() => setEditingAssignment("new")}
-          />
-        )}
-        {tab === "assignments" && editingAssignment && (
-          <AssignmentEditor
-            token={token}
-            assignmentId={editingAssignment === "new" ? null : editingAssignment}
-            profiles={profiles}
-            onBack={() => setEditingAssignment(null)}
-          />
-        )}
-
-        {tab === "bots" && (
-          <BotGroupsList
-            groups={botGroups}
-            loading={botsLoading}
-            error={botsError}
-          />
-        )}
-      </main>
+function Centered({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-gray-50">
+      <div className="rounded-lg bg-white p-8 text-center shadow-md">{children}</div>
     </div>
   );
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::http::{HeaderName, Method};
 use axum::middleware;
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, post};
 use tokio::net::TcpListener;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -45,44 +45,70 @@ async fn main() {
             HeaderName::from_static("authorization"),
         ]);
 
-    let api_routes = Router::new()
-        .route("/api/sessions", get(handlers::api::list_sessions))
-        .route("/api/profiles", get(handlers::api::list_profiles))
+    // Everything a member does inside one organization. Handlers reach the
+    // organization's data only through the `OrgContext` extractor, which
+    // checks membership.
+    let org_routes = Router::new()
+        .route("/", get(handlers::orgs::get_org))
+        .route("/members", get(handlers::orgs::list_members))
+        .route("/members/:user_id", delete(handlers::orgs::remove_member))
         .route(
-            "/api/profiles/:profile_id",
-            get(handlers::api::get_profile).put(handlers::api::update_profile),
+            "/invites",
+            get(handlers::orgs::list_invites).post(handlers::orgs::create_invite),
+        )
+        .route("/invites/:token", delete(handlers::orgs::revoke_invite))
+        .route(
+            "/api-tokens",
+            get(handlers::orgs::list_api_tokens).post(handlers::orgs::create_api_token),
         )
         .route(
-            "/api/assignments",
+            "/api-tokens/:token_id",
+            delete(handlers::orgs::revoke_api_token),
+        )
+        .route("/sessions", get(handlers::api::list_sessions))
+        .route(
+            "/profiles",
+            get(handlers::api::list_profiles).post(handlers::api::create_profile),
+        )
+        .route(
+            "/profiles/:profile_id",
+            get(handlers::api::get_profile)
+                .put(handlers::api::update_profile)
+                .delete(handlers::api::delete_profile),
+        )
+        .route(
+            "/assignments",
             get(handlers::api::list_assignments).post(handlers::api::create_assignment),
         )
         .route(
-            "/api/assignments/:id",
+            "/assignments/:id",
             get(handlers::api::get_assignment)
                 .put(handlers::api::update_assignment)
                 .delete(handlers::api::delete_assignment),
         )
-        .route(
-            "/api/calendar/status",
-            get(handlers::api::list_calendar_status),
-        )
-        .route(
-            "/api/calendar/reauth",
-            post(handlers::api::calendar_reauth_url),
-        )
-        .route("/api/bot-groups", get(handlers::api::list_bot_groups))
-        .route("/api/voices", get(handlers::api::list_voices))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::auth::require_auth,
-        ));
+        .route("/calendar/status", get(handlers::api::list_calendar_status))
+        .route("/calendar/reauth", post(handlers::api::calendar_reauth_url))
+        .route("/bot-groups", get(handlers::api::list_bot_groups));
 
-    let app = Router::new()
+    let api_routes = Router::new()
+        .route("/api/me", get(handlers::orgs::me))
+        .route("/api/orgs", post(handlers::orgs::create_org))
+        .route("/api/invites/:token", get(handlers::orgs::preview_invite))
+        .route(
+            "/api/invites/:token/accept",
+            post(handlers::orgs::accept_invite),
+        )
+        .route("/api/voices", get(handlers::api::list_voices))
+        .nest("/api/orgs/:org_id", org_routes)
+        .route_layer(middleware::from_fn(handlers::auth::require_auth));
+
+    // Webhooks only Twilio may call: each request must carry a valid
+    // X-Twilio-Signature.
+    let twilio_routes = Router::new()
         .route(
             "/incoming-call",
             post(handlers::incoming_call::incoming_call),
         )
-        .route("/media-stream", any(handlers::media_stream::media_stream))
         .route(
             "/outbound-call",
             post(handlers::outbound_call::outbound_call),
@@ -91,11 +117,19 @@ async fn main() {
             "/outbound-call-status",
             post(handlers::outbound_call::outbound_call_status),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            steve_assist::twilio::signature::require_twilio_signature,
+        ));
+
+    let app = Router::new()
+        .route("/media-stream", any(handlers::media_stream::media_stream))
         .route("/auth/google/start", get(handlers::google_auth::start))
         .route(
             "/auth/google/callback",
             get(handlers::google_auth::callback),
         )
+        .merge(twilio_routes)
         .merge(api_routes)
         .with_state(state)
         .layer(cors);

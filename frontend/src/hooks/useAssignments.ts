@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from "react";
 import type { Assignment, CreateAssignmentRequest } from "../types";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
+import { orgUrl } from "../api";
 
 export function useAssignments(token: string | null) {
   const [assignments, setAssignments] = useState<Assignment[]>([]);
@@ -12,7 +12,7 @@ export function useAssignments(token: string | null) {
     if (!token) return;
     setError(null);
     try {
-      const res = await fetch(`${API_BASE}/api/assignments`, {
+      const res = await fetch(orgUrl("/assignments"), {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -49,7 +49,7 @@ export function useAssignment(token: string | null, id: string | null) {
       setLoading(true);
       setError(null);
       try {
-        const res = await fetch(`${API_BASE}/api/assignments/${id}`, {
+        const res = await fetch(orgUrl(`/assignments/${id}`), {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -71,7 +71,7 @@ export function useAssignment(token: string | null, id: string | null) {
     setSaving(true);
     setError(null);
     try {
-      const res = await fetch(`${API_BASE}/api/assignments/${id}`, {
+      const res = await fetch(orgUrl(`/assignments/${id}`), {
         method: "PUT",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify(updated),
@@ -88,7 +88,7 @@ export function useAssignment(token: string | null, id: string | null) {
 
   const remove = useCallback(async () => {
     if (!token || !id) return;
-    const res = await fetch(`${API_BASE}/api/assignments/${id}`, {
+    const res = await fetch(orgUrl(`/assignments/${id}`), {
       method: "DELETE",
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -102,7 +102,7 @@ export async function createAssignment(
   token: string,
   data: CreateAssignmentRequest,
 ): Promise<string> {
-  const res = await fetch(`${API_BASE}/api/assignments`, {
+  const res = await fetch(orgUrl("/assignments"), {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,

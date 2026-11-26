@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { SessionSummary } from "../types";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
+import { orgUrl } from "../api";
 
 export function useSessions(token: string | null) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -17,7 +17,7 @@ export function useSessions(token: string | null) {
       setLoading(true);
       setError(null);
       try {
-        const res = await fetch(`${API_BASE}/api/sessions`, {
+        const res = await fetch(orgUrl("/sessions"), {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);

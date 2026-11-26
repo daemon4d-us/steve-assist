@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { BotCallGroup } from "../types";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
+import { orgUrl } from "../api";
 
 export function useBotGroups(token: string | null) {
   const [groups, setGroups] = useState<BotCallGroup[]>([]);
@@ -16,7 +16,7 @@ export function useBotGroups(token: string | null) {
       setLoading(true);
       setError(null);
       try {
-        const res = await window.fetch(`${API_BASE}/api/bot-groups`, {
+        const res = await window.fetch(orgUrl("/bot-groups"), {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);

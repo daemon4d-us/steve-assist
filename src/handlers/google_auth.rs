@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::services::db;
 use crate::services::google_calendar::{self, SCOPES};
+use crate::services::tokens::{Claims, OAUTH_STATE_TTL_SECS};
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -15,6 +16,8 @@ pub struct StartParams {
     /// label for this calendar account, e.g. "personal" or "work"
     pub label: String,
     pub secret: String,
+    /// Organization the calendar is connected for.
+    pub org: String,
 }
 
 pub async fn start(
@@ -29,12 +32,17 @@ pub async fn start(
     if params.secret != cfg.setup_secret {
         return Err(StatusCode::FORBIDDEN);
     }
-    if params.label.is_empty() {
+    if !db::is_valid_id(&params.label) || !db::is_valid_id(&params.org) {
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    // Use the label as the OAuth state so the callback knows which account this is.
-    let state_param = params.label;
+    // The signed state tells the callback which organization and account
+    // this is, and cannot be forged to attach a calendar to someone else's.
+    let state_param = state.signer.sign(&Claims::OauthState {
+        org_id: params.org,
+        label: params.label,
+        exp: Utc::now().timestamp() + OAUTH_STATE_TTL_SECS,
+    });
 
     let auth_url = url::Url::parse_with_params(
         "https://accounts.google.com/o/oauth2/v2/auth",
@@ -77,7 +85,17 @@ pub async fn callback(
     }
 
     let code = params.code.ok_or(StatusCode::BAD_REQUEST)?;
-    let label = params.state.ok_or(StatusCode::BAD_REQUEST)?;
+    let oauth_state = params.state.ok_or(StatusCode::BAD_REQUEST)?;
+    let (org_id, label) = match state.signer.verify(&oauth_state) {
+        Some(Claims::OauthState { org_id, label, exp }) if exp >= Utc::now().timestamp() => {
+            (org_id, label)
+        }
+        _ => {
+            tracing::warn!("Google OAuth callback with an invalid or expired state");
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    };
+    let odb = state.org_db(&org_id).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let exchange = google_calendar::exchange_code(
         &cfg.client_id,
@@ -115,14 +133,17 @@ pub async fn callback(
         updated_at: Utc::now(),
     };
 
-    db::upsert_calendar_tokens(&state.firestore_db, &tokens)
+    db::upsert_calendar_tokens(&odb, &tokens)
         .await
         .map_err(|e| {
             tracing::error!("Failed to save calendar tokens: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    tracing::info!("Saved calendar tokens for label={label} email={:?}", email);
+    tracing::info!(
+        "Saved calendar tokens for org={org_id} label={label} email={:?}",
+        email
+    );
     Ok((
         StatusCode::OK,
         format!(
