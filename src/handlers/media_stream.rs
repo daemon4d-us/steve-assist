@@ -8,7 +8,9 @@ use tokio::sync::Mutex;
 
 use crate::services::db::{AgentProfile, OrgDb};
 use crate::services::tokens::Claims;
-use crate::services::{assistant, calendar_tools, call_control, db, elevenlabs, llm, speech};
+use crate::services::{
+    assistant, billing, calendar_tools, call_control, db, elevenlabs, llm, speech,
+};
 use crate::state::AppState;
 use crate::twilio::{audio, dtmf, messages as twilio_msg};
 
@@ -38,6 +40,8 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
     // from a token the server signed itself; nothing is read from or written
     // to Firestore before that.
     let org: Arc<OnceLock<OrgDb>> = Arc::new(OnceLock::new());
+    // When the authorized stream started; what the call is metered from.
+    let call_started: Arc<OnceLock<std::time::Instant>> = Arc::new(OnceLock::new());
     // The agent profile this call runs with. Starts as the built-in template
     // and is replaced by the organization's latest Firestore copy on the
     // `start` event, so dashboard edits (name, prompts, model, voice) apply
@@ -70,6 +74,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
         let call_profile = call_profile.clone();
         let is_outbound_call = is_outbound_call.clone();
         let org = org.clone();
+        let call_started = call_started.clone();
         let state = state.clone();
         async move {
             while let Some(Ok(msg)) = twilio_stream.next().await {
@@ -109,6 +114,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                             tracing::warn!("Ignoring a second start event on one stream");
                             continue;
                         }
+                        let _ = call_started.set(std::time::Instant::now());
                         tracing::info!(
                             "Call {} belongs to organization {}",
                             start.call_sid,
@@ -771,6 +777,13 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                 });
             }
         }
+    }
+
+    // Meter the call, whether or not there is anything to summarize.
+    if let (Some(odb), Some(started)) = (org.get().cloned(), call_started.get()) {
+        let seconds = started.elapsed().as_secs();
+        let state = state.clone();
+        tokio::spawn(async move { billing::record_call(&state, &odb, seconds).await });
     }
 
     // End-of-call processing

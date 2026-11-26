@@ -12,6 +12,7 @@ interface Billing {
   has_subscribed: boolean;
   trial_days: number;
   entitlement: { inbound: boolean; outbound: boolean; write: boolean; minute_cap: number | null };
+  minutes_used: number;
 }
 
 interface Props {
@@ -121,7 +122,7 @@ export function BillingBanner({ token, isOwner }: Props) {
     tone = "blue";
     message = billing.cancel_at_period_end
       ? `Free trial. It ends on ${formatDate(billing.trial_end)} and will not renew.`
-      : `Free trial until ${formatDate(billing.trial_end)}, then $100 a month. ${billing.entitlement.minute_cap ?? 60} call minutes are included in the trial.`;
+      : `Free trial until ${formatDate(billing.trial_end)}, then $100 a month.`;
     action = { label: "Manage billing", path: "/billing/portal" };
   } else if (status === "active") {
     message = billing.cancel_at_period_end
@@ -143,6 +144,23 @@ export function BillingBanner({ token, isOwner }: Props) {
     tone = "amber";
     message = `Start your ${billing.trial_days}-day free trial to get a phone number and take calls. A card is required; nothing is charged until the trial ends, then it is $100 a month.`;
     action = { label: "Start free trial", path: "/billing/checkout" };
+  }
+
+  // Included call minutes: shown while subscribed, a warning from 80%, and
+  // at 100% the reason calls have stopped.
+  const cap = billing.entitlement.minute_cap;
+  const used = billing.minutes_used;
+  if (!confirming && cap !== null && status && LIVE.includes(status)) {
+    const trial = status === "trialing";
+    if (used >= cap) {
+      tone = "red";
+      message = trial
+        ? `All ${cap} call minutes of the trial are used. Calls are not answered or placed until the trial ends on ${formatDate(billing.trial_end)}.`
+        : `All ${cap} call minutes of this billing period are used. Calls are not answered or placed until the next period starts on ${formatDate(billing.current_period_end)}.`;
+    } else {
+      message += ` ${used} of ${cap} ${trial ? "trial " : ""}call minutes used${trial ? "" : " this period"}.`;
+      if (used >= cap * 0.8 && tone !== "red") tone = "amber";
+    }
   }
 
   const tones = {

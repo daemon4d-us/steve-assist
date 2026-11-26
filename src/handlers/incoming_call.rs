@@ -18,6 +18,14 @@ const NOT_IN_SERVICE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     <Hangup/>
 </Response>"#;
 
+/// For a subscribed number whose included minutes are used up. The caller is
+/// a third party, so it says nothing about why.
+const UNAVAILABLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Say>This number cannot take calls right now. Please try again later.</Say>
+    <Hangup/>
+</Response>"#;
+
 /// Which organization (and optionally profile) answers calls to `to`: its
 /// `phone_numbers` entry, or the deployment's default organization.
 async fn route(state: &AppState, to: &str) -> Option<(String, Option<String>)> {
@@ -51,16 +59,27 @@ pub async fn incoming_call(
         );
     };
 
-    // No subscription, no service. If the check itself fails the call is
-    // answered: a Firestore hiccup must not turn paying callers away.
-    match state.org_entitlement(&org_id).await {
-        Ok(entitlement) if !entitlement.inbound => {
+    // No subscription, no service; no minutes left, no calls until the next
+    // period. If the check itself fails the call is answered: a Firestore
+    // hiccup must not turn paying callers away.
+    match state.org_allowance(&org_id).await {
+        Ok(allowance) if !allowance.entitlement.inbound => {
             tracing::warn!(
                 "Organization {org_id} has no active subscription; rejecting {call_sid}"
             );
             return (
                 [(header::CONTENT_TYPE, "text/xml")],
                 NOT_IN_SERVICE.to_string(),
+            );
+        }
+        Ok(allowance) if allowance.cap_reached() => {
+            tracing::warn!(
+                "Organization {org_id} has used its {} call minutes; rejecting {call_sid}",
+                allowance.minutes_used()
+            );
+            return (
+                [(header::CONTENT_TYPE, "text/xml")],
+                UNAVAILABLE.to_string(),
             );
         }
         Ok(_) => {}

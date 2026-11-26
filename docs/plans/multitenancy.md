@@ -137,6 +137,14 @@ Checkout → webhook → Firestore path was not run. Two things moved to phase 4
 minute metering, and limiting trial outbound calls to verified numbers. The
 Stripe customer is created at the first Checkout, not with the organization.
 
+Minute metering (from phase 4) is implemented: each media stream's length is
+added to `orgs/{org}/usage/{period}`, the period being the subscription's
+current Stripe period, and at the cap inbound calls are turned away and
+assignments wait. Calls in progress are not cut off. The dashboard banner
+shows usage, warns at 80% and explains the block at 100%. Still open in
+phase 4: number purchase and release, and trial outbound calls to verified
+numbers only.
+
 1. **Close the trust gaps.** Validate `X-Twilio-Signature` on `/incoming-call`,
    `/outbound-call` and `/outbound-call-status`. The TwiML carries a
    short-lived HMAC token over `call_sid + org_id`, verified by `/media-stream`

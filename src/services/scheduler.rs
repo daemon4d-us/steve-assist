@@ -27,11 +27,12 @@ async fn check_and_execute(
     for org in db::list_orgs(&state.firestore_db).await? {
         // Assignments of an organization that may not dial stay pending and
         // go out once it may again.
-        if !billing::entitlement(&org.billing, billing_enabled).outbound {
+        let entitlement = billing::entitlement(&org.billing, billing_enabled);
+        if !entitlement.outbound {
             continue;
         }
         let odb = state.org_db(&org.id)?;
-        if let Err(e) = run_org(state, &odb).await {
+        if let Err(e) = run_org(state, &odb, &org, entitlement.minute_cap.is_some()).await {
             tracing::error!("Scheduler error for organization {}: {e}", org.id);
         }
     }
@@ -57,9 +58,21 @@ async fn caller_id(state: &AppState, odb: &db::OrgDb) -> String {
 async fn run_org(
     state: &AppState,
     odb: &db::OrgDb,
+    org: &db::Org,
+    metered: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let assignments = db::list_due_assignments(odb).await?;
     if assignments.is_empty() {
+        return Ok(());
+    }
+    // Out of minutes: like any organization that may not dial, its
+    // assignments wait. Usage is only read when there is something to dial.
+    if metered && !billing::allowance(state, org).await?.outbound() {
+        tracing::info!(
+            "Organization {} has used its call minutes; {} assignment(s) wait",
+            org.id,
+            assignments.len()
+        );
         return Ok(());
     }
     let from = caller_id(state, odb).await;

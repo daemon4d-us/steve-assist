@@ -41,7 +41,7 @@ Each inbound call gets its own Tokio task with isolated conversation state.
 
 ## Multi-tenancy
 
-The service is multi-tenant: every caller, session, memory, profile, assignment and calendar belongs to one organization. `docs/plans/multitenancy.md` is the plan; phases 1 (trust), 2 (tenancy core), 3 (billing) and 7 (migration tool) are implemented; self-serve number provisioning and call-minute metering are not.
+The service is multi-tenant: every caller, session, memory, profile, assignment and calendar belongs to one organization. `docs/plans/multitenancy.md` is the plan; phases 1 (trust), 2 (tenancy core), 3 (billing) and 7 (migration tool) are implemented, as is call-minute metering from phase 4; self-serve number provisioning is not.
 
 - **Tenant data is only reachable through `db::OrgDb`**, a Firestore handle scoped to `orgs/{org_id}`. Every tenant function in `services/db.rs` takes one; only the platform collections (`users`, `orgs`, `invites`, `phone_numbers`) take the bare `FirestoreDb`. Never add a tenant query that takes `FirestoreDb`.
 - **Dashboard API** lives under `/api/orgs/:org_id/...`. Handlers take the `OrgContext` extractor (`handlers/auth.rs`), which checks that the signed-in Google user is a member and yields the `OrgDb`. Owner-only actions call `ctx.require_owner()`. `/api/me`, `POST /api/orgs` and `/api/invites/:token[/accept]` are the only endpoints outside an organization (`handlers/orgs.rs`).
@@ -60,7 +60,7 @@ Stripe subscriptions, one per organization: 100 USD/month after a 7-day trial wi
 - **Stripe is the authority.** `orgs/{id}.billing` is a copy. Every webhook event, and the dashboard on return from Checkout, only triggers `billing::sync_org`, which re-reads the customer's subscription from Stripe; nothing is taken from the event payload except the customer or charge id. Never write `billing.status` from anywhere else.
 - `POST /stripe/webhook` verifies `Stripe-Signature` over the raw body, deduplicates through `stripe_events/{event_id}`, and maps the event to an organization through `stripe_customers/{customer_id}`, not through metadata. It answers 200 only after the event was acted on.
 - Dashboard endpoints (`handlers/billing.rs`): `GET /billing`, owner-only `POST /billing/checkout` and `POST /billing/portal`, each returning a Stripe URL to redirect to.
-- The minute caps in the entitlement (60 in trial, 500 paid) are reported but not enforced yet.
+- **Call minutes are metered** against the entitlement's cap (60 in trial, 500 per paid period). When a media stream ends, `billing::record_call` adds its length to `orgs/{org}/usage/{period}` with Firestore increments; every stream counts (inbound, outbound, bridge). The period (`billing::usage_period`) is named by the subscription's `current_period_end`, so usage starts from zero when Stripe moves to the next period; organizations without a subscription are recorded per calendar month. `billing::Allowance` (entitlement plus usage) is what `/incoming-call` and the scheduler check: at the cap, callers hear "cannot take calls right now" and assignments wait. A call in progress is never cut off, so a period can overrun by one call (at most `MAX_CALL_SECONDS`). The dashboard banner shows minutes used, warns from 80% and explains the block at 100%.
 
 ## Conversation Loop (media_stream handler)
 
@@ -92,6 +92,7 @@ Everything else is under `orgs/{org_id}/`:
 - **`call_sessions/{call_sid}`** — session records (caller_phone, caller_name, started_at, ended_at, summary)
 - **`call_sessions/{call_sid}/messages/{id}`** — individual messages (role, content, timestamp)
 - **`memories/{auto_id}`** — distilled facts from past conversations (caller_phone, call_sid, content, active)
+- **`usage/{period}`** — seconds, calls (call time metered per billing period)
 - **`assignments`, `calendar_tokens`, `bookings`, `bot_call_groups`**
 
 The pre-tenancy top-level collections (`callers`, `call_sessions`, `memories`, `agent_profiles`, ...) are no longer read. `steve-migrate` (`src/bin/steve_migrate.rs`) copies them under an organization: `cargo run --bin steve-migrate -- --org-name "<name>" --owner <email> --phone <e164>` is a dry run, `--apply` performs it. It only adds (existing destination documents are skipped, the old collections are untouched), so it can be re-run. It is the one place that reads tenant collections through a bare `FirestoreDb`.

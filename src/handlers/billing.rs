@@ -50,6 +50,9 @@ pub struct BillingResponse {
     pub has_subscribed: bool,
     pub trial_days: u32,
     pub entitlement: Entitlement,
+    /// Whole call minutes used in the current period, against
+    /// `entitlement.minute_cap`.
+    pub minutes_used: u32,
 }
 
 #[derive(Deserialize)]
@@ -65,24 +68,27 @@ pub async fn get_billing(
     ctx: OrgContext,
     Query(query): Query<BillingQuery>,
 ) -> Result<Json<BillingResponse>, StatusCode> {
-    let mut billing = db::get_org(ctx.db.global(), &ctx.org_id)
+    let mut org = db::get_org(ctx.db.global(), &ctx.org_id)
         .await
         .map_err(internal("Failed to load organization"))?
-        .ok_or(StatusCode::NOT_FOUND)?
-        .billing;
+        .ok_or(StatusCode::NOT_FOUND)?;
     if let (true, Some(stripe)) = (query.refresh, state.stripe.as_ref()) {
         match billing::sync_org(&state, stripe, &ctx.org_id).await {
-            Ok(Some(fresh)) => billing = fresh,
+            Ok(Some(fresh)) => org.billing = fresh,
             Ok(None) => {}
             // Stale state is still an answer.
             Err(e) => tracing::error!("Billing refresh for {} failed: {e}", ctx.org_id),
         }
     }
-    let enabled = state.billing_enabled();
+    let allowance = billing::allowance(&state, &org)
+        .await
+        .map_err(internal("Failed to load usage"))?;
+    let billing = org.billing;
     Ok(Json(BillingResponse {
-        enabled,
+        enabled: state.billing_enabled(),
         exempt: billing.exempt,
-        entitlement: billing::entitlement(&billing, enabled),
+        minutes_used: allowance.minutes_used(),
+        entitlement: allowance.entitlement,
         has_subscribed: billing.stripe_subscription_id.is_some(),
         status: billing.status,
         trial_end: billing.trial_end,

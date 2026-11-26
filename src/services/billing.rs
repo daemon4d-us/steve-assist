@@ -6,7 +6,7 @@
 //! writes what it finds, so late, repeated or out-of-order events are
 //! harmless.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::services::db::{self, OrgBilling};
@@ -27,7 +27,7 @@ pub struct Entitlement {
     /// Members may change things in the dashboard (otherwise read-only).
     pub write: bool,
     /// Call minutes included per billing period; `None` is unlimited.
-    /// Metering against it is not enforced yet.
+    /// Enforced through `Allowance`.
     pub minute_cap: Option<u32>,
 }
 
@@ -75,6 +75,81 @@ pub fn entitlement(billing: &OrgBilling, billing_enabled: bool) -> Entitlement {
     entitlement
 }
 
+/// The metering period usage is recorded under. A subscribed organization
+/// is metered per Stripe period (the trial is one), named by the period's
+/// end, so usage starts from zero when Stripe moves the subscription to its
+/// next period. Everyone else is recorded per calendar month.
+pub fn usage_period(billing: &OrgBilling, now: DateTime<Utc>) -> String {
+    match billing.current_period_end {
+        Some(end) => format!("until-{}", end.timestamp()),
+        None => now.format("month-%Y-%m").to_string(),
+    }
+}
+
+/// An entitlement together with the call time used against its minute cap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Allowance {
+    pub entitlement: Entitlement,
+    pub used_seconds: i64,
+}
+
+impl Allowance {
+    /// Whole minutes used in the current period.
+    pub fn minutes_used(&self) -> u32 {
+        (self.used_seconds.max(0) / 60) as u32
+    }
+
+    /// The period's included minutes are used up: no calls in or out until
+    /// the next period.
+    pub fn cap_reached(&self) -> bool {
+        self.entitlement
+            .minute_cap
+            .is_some_and(|cap| self.minutes_used() >= cap)
+    }
+
+    pub fn inbound(&self) -> bool {
+        self.entitlement.inbound && !self.cap_reached()
+    }
+
+    pub fn outbound(&self) -> bool {
+        self.entitlement.outbound && !self.cap_reached()
+    }
+}
+
+/// The organization's entitlement and its usage in the current period.
+pub async fn allowance(state: &AppState, org: &db::Org) -> db::DbResult<Allowance> {
+    let odb = state.org_db(&org.id)?;
+    let period = usage_period(&org.billing, Utc::now());
+    Ok(Allowance {
+        entitlement: entitlement(&org.billing, state.billing_enabled()),
+        used_seconds: db::get_usage(&odb, &period).await?.seconds,
+    })
+}
+
+/// Count a finished call against the organization's current period. Every
+/// media stream counts, whatever carried it: inbound, outbound or the bridge.
+pub async fn record_call(state: &AppState, odb: &db::OrgDb, seconds: u64) {
+    if seconds == 0 {
+        return;
+    }
+    let org_id = odb.org_id();
+    let result = async {
+        let billing = db::get_org(&state.firestore_db, org_id)
+            .await?
+            .map(|org| org.billing)
+            .unwrap_or_default();
+        let period = usage_period(&billing, Utc::now());
+        db::add_usage(odb, &period, seconds as i64).await?;
+        db::DbResult::Ok(period)
+    }
+    .await;
+    match result {
+        Ok(period) => tracing::info!("Usage for {org_id}: +{seconds}s in {period}"),
+        // Logged with the amount so it can be added by hand.
+        Err(e) => tracing::error!("Failed to record {seconds}s of usage for {org_id}: {e}"),
+    }
+}
+
 impl AppState {
     pub fn billing_enabled(&self) -> bool {
         self.stripe.is_some()
@@ -90,6 +165,24 @@ impl AppState {
             Some(org) => entitlement(&org.billing, true),
             None => Entitlement::NONE,
         })
+    }
+
+    /// The allowance of an organization, read from Firestore. Without
+    /// billing nothing is limited, so nothing is read.
+    pub async fn org_allowance(&self, org_id: &str) -> db::DbResult<Allowance> {
+        if !self.billing_enabled() {
+            return Ok(Allowance {
+                entitlement: Entitlement::FULL,
+                used_seconds: 0,
+            });
+        }
+        match db::get_org(&self.firestore_db, org_id).await? {
+            Some(org) => allowance(self, &org).await,
+            None => Ok(Allowance {
+                entitlement: Entitlement::NONE,
+                used_seconds: 0,
+            }),
+        }
     }
 }
 
@@ -279,6 +372,49 @@ mod tests {
         for status in [None, Some("canceled"), Some("unpaid"), Some("incomplete")] {
             assert_eq!(entitlement(&billing(status), true), Entitlement::NONE);
         }
+    }
+
+    #[test]
+    fn calls_stop_when_the_included_minutes_are_used() {
+        let trial = |used_seconds| Allowance {
+            entitlement: entitlement(&billing(Some("trialing")), true),
+            used_seconds,
+        };
+        let almost = trial(i64::from(TRIAL_MINUTES) * 60 - 1);
+        assert!(!almost.cap_reached() && almost.inbound() && almost.outbound());
+        assert_eq!(almost.minutes_used(), TRIAL_MINUTES - 1);
+        let spent = trial(i64::from(TRIAL_MINUTES) * 60);
+        assert!(spent.cap_reached() && !spent.inbound() && !spent.outbound());
+        // The dashboard stays writable: the cap limits calls, not the account.
+        assert!(spent.entitlement.write);
+
+        // The same usage is well within the paid plan.
+        let paid = Allowance {
+            entitlement: entitlement(&billing(Some("active")), true),
+            used_seconds: spent.used_seconds,
+        };
+        assert!(paid.inbound() && paid.outbound());
+
+        let exempt = Allowance {
+            entitlement: Entitlement::FULL,
+            used_seconds: 1_000_000,
+        };
+        assert!(!exempt.cap_reached());
+    }
+
+    #[test]
+    fn usage_is_metered_per_stripe_period_or_calendar_month() {
+        use chrono::TimeZone;
+        let now = Utc.with_ymd_and_hms(2026, 11, 26, 12, 0, 0).unwrap();
+        assert_eq!(usage_period(&billing(None), now), "month-2026-11");
+        let end = Utc.timestamp_opt(1796277193, 0).unwrap();
+        let subscribed = OrgBilling {
+            current_period_end: Some(end),
+            ..billing(Some("trialing"))
+        };
+        assert_eq!(usage_period(&subscribed, now), "until-1796277193");
+        assert!(db::is_valid_id(&usage_period(&subscribed, now)));
+        assert!(db::is_valid_id(&usage_period(&billing(None), now)));
     }
 
     #[test]

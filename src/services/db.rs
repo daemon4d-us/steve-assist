@@ -23,6 +23,7 @@ const MEMORIES_COLLECTION: &str = "memories";
 const CALENDAR_TOKENS_COLLECTION: &str = "calendar_tokens";
 const BOOKINGS_COLLECTION: &str = "bookings";
 const BOT_CALL_GROUPS_COLLECTION: &str = "bot_call_groups";
+const USAGE_COLLECTION: &str = "usage";
 
 /// The profile an organization's calls use unless a number or assignment
 /// names another one. Created with the organization and never deleted.
@@ -1119,6 +1120,53 @@ pub async fn end_session(
     Ok(())
 }
 
+// --- Call-minute usage ---
+
+/// Call time an organization has used in one metering period
+/// (`usage/{period}`; `services::billing::usage_period` names the period).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    #[serde(default)]
+    pub seconds: i64,
+    #[serde(default)]
+    pub calls: i64,
+}
+
+/// Usage in a period; zero when nothing has been recorded in it yet.
+pub async fn get_usage(odb: &OrgDb, period: &str) -> DbResult<Usage> {
+    let usage: Option<Usage> = odb
+        .db
+        .fluent()
+        .select()
+        .by_id_in(USAGE_COLLECTION)
+        .parent(&odb.parent)
+        .obj()
+        .one(period)
+        .await?;
+    Ok(usage.unwrap_or_default())
+}
+
+/// Add one call of `seconds` to a period. The increments are applied by
+/// Firestore, so calls that end at the same moment are all counted.
+pub async fn add_usage(odb: &OrgDb, period: &str, seconds: i64) -> DbResult<()> {
+    let transforms = |field: &str, by: i64| {
+        firestore::FirestoreFieldTransform::new(
+            field.to_string(),
+            firestore::FirestoreFieldTransformType::Increment(by.into()),
+        )
+    };
+    let mut transaction = odb.db.begin_transaction().await?;
+    transaction.transform_at(
+        &odb.parent,
+        USAGE_COLLECTION,
+        period,
+        None,
+        vec![transforms("seconds", seconds), transforms("calls", 1)],
+    )?;
+    transaction.commit().await?;
+    Ok(())
+}
+
 // --- Message operations ---
 
 pub async fn save_message(odb: &OrgDb, call_sid: &str, role: &str, content: &str) -> DbResult<()> {
@@ -1576,4 +1624,50 @@ pub async fn forget_caller(odb: &OrgDb, phone: &str) -> DbResult<usize> {
         removed += 1;
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Talks to the Firestore project named by `GCP_PROJECT_ID`, under an
+    /// organization id nothing else uses, and removes what it wrote:
+    /// `cargo test live_usage -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_usage_counter_adds_up() {
+        dotenvy::dotenv().ok();
+        let db = init(&std::env::var("GCP_PROJECT_ID").expect("GCP_PROJECT_ID"))
+            .await
+            .unwrap();
+        let odb = OrgDb::new(&db, "live-test-usage").unwrap();
+        let period = format!("test-{}", random_hex(6));
+
+        assert_eq!(get_usage(&odb, &period).await.unwrap(), Usage::default());
+        // The first increment creates the document; concurrent ones all land.
+        add_usage(&odb, &period, 61).await.unwrap();
+        let (a, b, c) = tokio::join!(
+            add_usage(&odb, &period, 10),
+            add_usage(&odb, &period, 20),
+            add_usage(&odb, &period, 30),
+        );
+        a.and(b).and(c).unwrap();
+        let usage = get_usage(&odb, &period).await;
+
+        db.fluent()
+            .delete()
+            .from(USAGE_COLLECTION)
+            .parent(&odb.parent)
+            .document_id(&period)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            usage.unwrap(),
+            Usage {
+                seconds: 121,
+                calls: 4
+            }
+        );
+    }
 }
