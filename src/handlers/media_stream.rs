@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -6,7 +6,8 @@ use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::Mutex;
 
-use crate::services::db::AgentProfile;
+use crate::services::db::{AgentProfile, OrgDb};
+use crate::services::tokens::Claims;
 use crate::services::{assistant, calendar_tools, call_control, db, elevenlabs, llm, speech};
 use crate::state::AppState;
 use crate::twilio::{audio, dtmf, messages as twilio_msg};
@@ -33,12 +34,16 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
     // True while a caller-name extraction is running, so unknown-caller turns
     // don't launch overlapping extractions.
     let name_lookup_inflight: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
-    // The agent profile this call runs with. Starts as the startup snapshot and
-    // is replaced by the latest Firestore copy on the `start` event, so
-    // dashboard edits (name, prompts, model, voice) apply to the next call
-    // without a restart.
+    // The organization this call belongs to. Set once, on the `start` event,
+    // from a token the server signed itself; nothing is read from or written
+    // to Firestore before that.
+    let org: Arc<OnceLock<OrgDb>> = Arc::new(OnceLock::new());
+    // The agent profile this call runs with. Starts as the built-in template
+    // and is replaced by the organization's latest Firestore copy on the
+    // `start` event, so dashboard edits (name, prompts, model, voice) apply
+    // to the next call without a restart.
     let call_profile: Arc<Mutex<Arc<AgentProfile>>> =
-        Arc::new(Mutex::new(Arc::new(state.agent_profile.clone())));
+        Arc::new(Mutex::new(Arc::new(state.template_profile(""))));
     let is_outbound_call: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
 
     // Create audio channel upfront
@@ -64,6 +69,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
         let twilio_sink = twilio_sink.clone();
         let call_profile = call_profile.clone();
         let is_outbound_call = is_outbound_call.clone();
+        let org = org.clone();
         let state = state.clone();
         async move {
             while let Some(Ok(msg)) = twilio_stream.next().await {
@@ -85,6 +91,29 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                         start,
                     } => {
                         tracing::info!("Stream started: call_sid={}", start.call_sid);
+
+                        // Nothing below runs for a stream that cannot prove
+                        // which organization it belongs to.
+                        let (odb, token_profile_id) = match authorize_stream(&state, &start).await {
+                            Ok(auth) => auth,
+                            Err(reason) => {
+                                tracing::warn!(
+                                    "Rejected media stream for call {}: {reason}",
+                                    start.call_sid
+                                );
+                                let _ = twilio_sink.lock().await.send(Message::Close(None)).await;
+                                break;
+                            }
+                        };
+                        if org.set(odb.clone()).is_err() {
+                            tracing::warn!("Ignoring a second start event on one stream");
+                            continue;
+                        }
+                        tracing::info!(
+                            "Call {} belongs to organization {}",
+                            start.call_sid,
+                            odb.org_id()
+                        );
                         *stream_sid.lock().await = Some(sid);
                         *call_sid.lock().await = Some(start.call_sid.clone());
 
@@ -114,7 +143,8 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                                 .custom_parameters
                                 .get("profileId")
                                 .cloned()
-                                .unwrap_or_else(|| state.agent_profile_id.clone());
+                                .filter(|p| !p.is_empty())
+                                .unwrap_or_else(|| db::DEFAULT_PROFILE_ID.to_string());
                             let assignment_id = start
                                 .custom_parameters
                                 .get("assignmentId")
@@ -136,7 +166,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                             }
 
                             // Load the assignment's agent profile
-                            let profile = load_call_profile(&state, &profile_id).await;
+                            let profile = load_call_profile(&state, &odb, &profile_id).await;
                             *call_profile.lock().await = profile.clone();
 
                             let cn = if contact_name_val.is_empty() {
@@ -153,7 +183,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                             *system_prompt.lock().await = prompt;
 
                             // Create session record
-                            let db = state.firestore_db.clone();
+                            let db = odb.clone();
                             let csid = start.call_sid.clone();
                             let ph = contact_phone.clone();
                             tokio::spawn(async move {
@@ -182,7 +212,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                                     let greeting_llm_ms = greeting_started.elapsed().as_millis();
                                     tracing::info!("Outbound greeting: {greeting}");
                                     {
-                                        let db = state.firestore_db.clone();
+                                        let db = odb.clone();
                                         let csid = start.call_sid.clone();
                                         let g = greeting.clone();
                                         tokio::spawn(async move {
@@ -267,11 +297,14 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                             // copy so dashboard edits apply without a restart; memories for
                             // an unknown number simply come back empty.
                             let setup_started = std::time::Instant::now();
+                            let inbound_profile_id = token_profile_id
+                                .as_deref()
+                                .unwrap_or(db::DEFAULT_PROFILE_ID);
                             let (profile, calendar_tools, caller_lookup, memories) = tokio::join!(
-                                load_call_profile(&state, &state.agent_profile_id),
-                                calendar_tools::available_tools(&state),
-                                db::get_caller(&state.firestore_db, &phone),
-                                db::get_memories(&state.firestore_db, &phone, state.memory_depth),
+                                load_call_profile(&state, &odb, inbound_profile_id),
+                                calendar_tools::available_tools(&state, &odb),
+                                db::get_caller(&odb, &phone),
+                                db::get_memories(&odb, &phone, state.memory_depth),
                             );
                             let setup_ms = setup_started.elapsed().as_millis();
                             *call_profile.lock().await = profile.clone();
@@ -312,7 +345,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                             }
 
                             // Create session record (fire-and-forget)
-                            let db = state.firestore_db.clone();
+                            let db = odb.clone();
                             let csid = start.call_sid.clone();
                             let ph = phone.clone();
                             tokio::spawn(async move {
@@ -349,7 +382,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                                     // Persist the greeting as the first assistant
                                     // turn so it appears in the transcript.
                                     {
-                                        let db = state.firestore_db.clone();
+                                        let db = odb.clone();
                                         let csid = start.call_sid.clone();
                                         let g = greeting.clone();
                                         tokio::spawn(async move {
@@ -412,6 +445,11 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                         }
                     }
                     twilio_msg::TwilioInbound::Media { media, .. } => {
+                        // No audio reaches the recognizer before the stream
+                        // has proven which organization it belongs to.
+                        if org.get().is_none() {
+                            continue;
+                        }
                         let raw = audio::decode_payload(&media.payload);
                         if audio_tx.send(raw).await.is_err() {
                             tracing::error!("Speech audio channel closed");
@@ -439,11 +477,16 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
         let conversation = conversation.clone();
         let name_lookup_inflight = name_lookup_inflight.clone();
         let call_profile = call_profile.clone();
+        let org = org.clone();
         let state = state.clone();
         async move {
             let mut turn_index: u32 = 0;
             let mut consecutive_farewells: u32 = 0;
             while let Some(transcript) = transcript_rx.recv().await {
+                // Speech can only be acted on once the stream is authorized.
+                let Some(odb) = org.get().cloned() else {
+                    continue;
+                };
                 let turn_started = std::time::Instant::now();
                 turn_index += 1;
                 let current_prompt = system_prompt.lock().await.clone();
@@ -458,7 +501,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
 
                 // Save user message (fire-and-forget)
                 {
-                    let db = state.firestore_db.clone();
+                    let db = odb.clone();
                     let csid = csid.clone();
                     let t = transcript.clone();
                     tokio::spawn(async move {
@@ -482,7 +525,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                         let cn = caller_name.clone();
                         let cp = caller_phone.clone();
                         let sp = system_prompt.clone();
-                        let db = state.firestore_db.clone();
+                        let db = odb.clone();
                         let md = state.memory_depth;
                         let profile = profile.clone();
                         let inflight_flag = name_lookup_inflight.clone();
@@ -524,12 +567,13 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                 }
 
                 // Tool-use loop: ask the LLM, execute any tool calls, loop until only text
-                let mut tools = calendar_tools::available_tools(&state).await;
+                let mut tools = calendar_tools::available_tools(&state, &odb).await;
                 tools.push(call_control::end_call_tool());
                 let phone_for_tools = caller_phone.lock().await.clone().unwrap_or_default();
 
                 let turn = match run_tool_loop(
                     &state,
+                    &odb,
                     &profile,
                     &current_prompt,
                     &conversation,
@@ -588,7 +632,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
 
                 // Save assistant message (fire-and-forget)
                 {
-                    let db = state.firestore_db.clone();
+                    let db = odb.clone();
                     let csid = csid.clone();
                     let r = ai_response.clone();
                     tokio::spawn(async move {
@@ -736,16 +780,14 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
     let conv = conversation.lock().await.clone();
     let was_outbound = *is_outbound_call.lock().await;
 
-    if let (Some(csid), Some(phone)) = (csid, phone) {
+    if let (Some(csid), Some(phone), Some(odb)) = (csid, phone, org.get().cloned()) {
         let state = state.clone();
         tokio::spawn(async move {
             tracing::info!("Starting end-of-call processing for {csid}");
 
             if conv.len() < 2 {
                 // Too short to summarize
-                if let Err(e) =
-                    db::end_session(&state.firestore_db, &csid, name.as_deref(), None).await
-                {
+                if let Err(e) = db::end_session(&odb, &csid, name.as_deref(), None).await {
                     tracing::error!("Failed to end session: {e}");
                 }
                 return;
@@ -764,13 +806,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
             };
 
             // End session with summary
-            if let Err(e) = db::end_session(
-                &state.firestore_db,
-                &csid,
-                name.as_deref(),
-                summary.as_deref(),
-            )
-            .await
+            if let Err(e) = db::end_session(&odb, &csid, name.as_deref(), summary.as_deref()).await
             {
                 tracing::error!("Failed to end session: {e}");
             }
@@ -779,9 +815,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
             match assistant::extract_memories(state.llm.as_ref(), &conv).await {
                 Ok(facts) => {
                     for fact in facts {
-                        if let Err(e) =
-                            db::save_memory(&state.firestore_db, &phone, &csid, &fact).await
-                        {
+                        if let Err(e) = db::save_memory(&odb, &phone, &csid, &fact).await {
                             tracing::error!("Failed to save memory: {e}");
                         }
                     }
@@ -793,7 +827,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
             }
 
             // Update caller's last_seen
-            if let Err(e) = db::update_caller_last_seen(&state.firestore_db, &phone).await {
+            if let Err(e) = db::update_caller_last_seen(&odb, &phone).await {
                 tracing::error!("Failed to update caller last_seen: {e}");
             }
 
@@ -801,8 +835,15 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
             // conversation, decides if the caller was a recognizable bot, and
             // either creates a new bot group or appends to an existing one.
             if !was_outbound {
-                classify_and_record_bot_call(&state, &csid, &phone, &conv, summary.as_deref())
-                    .await;
+                classify_and_record_bot_call(
+                    &state,
+                    &odb,
+                    &csid,
+                    &phone,
+                    &conv,
+                    summary.as_deref(),
+                )
+                .await;
             }
         });
     }
@@ -815,12 +856,13 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
 /// Logs and swallows all errors — never propagates.
 async fn classify_and_record_bot_call(
     state: &Arc<AppState>,
+    odb: &OrgDb,
     call_sid: &str,
     phone: &str,
     conversation: &[llm::Message],
     summary: Option<&str>,
 ) {
-    let existing = match db::list_bot_groups(&state.firestore_db).await {
+    let existing = match db::list_bot_groups(odb).await {
         Ok(groups) => groups,
         Err(e) => {
             tracing::error!("Bot classify: failed to list existing groups: {e}");
@@ -868,7 +910,7 @@ async fn classify_and_record_bot_call(
             group.latest_call_at = now;
             group.call_count = group.call_count.saturating_add(1);
             let id = group.id.clone();
-            if let Err(e) = db::update_bot_group(&state.firestore_db, &id, &group).await {
+            if let Err(e) = db::update_bot_group(odb, &id, &group).await {
                 tracing::error!("Bot classify: failed to update group {id}: {e}");
             } else {
                 tracing::info!(
@@ -888,7 +930,7 @@ async fn classify_and_record_bot_call(
                 call_count: 1,
                 created_at: now,
             };
-            match db::create_bot_group(&state.firestore_db, &group).await {
+            match db::create_bot_group(odb, &group).await {
                 Ok(id) => {
                     tracing::info!("Bot classify: created new group '{name}' ({id}) with {phone}")
                 }
@@ -911,20 +953,69 @@ fn first_sentence(text: &str) -> &str {
     text
 }
 
-/// The latest copy of an agent profile for a call, falling back to the startup
-/// snapshot when Firestore has no such document or cannot be reached.
-async fn load_call_profile(state: &AppState, profile_id: &str) -> Arc<AgentProfile> {
-    match db::get_agent_profile(&state.firestore_db, profile_id).await {
+/// Work out which organization a media stream belongs to, from a token this
+/// server signed. Twilio streams carry the `streamToken` their webhook put in
+/// the TwiML, bound to the call sid and short-lived. Other clients (the
+/// Bluetooth bridge, the e2e harness) carry an organization API token, which
+/// must still be on record and not revoked. Returns the organization and the
+/// profile the phone number is routed to, if any.
+async fn authorize_stream(
+    state: &AppState,
+    start: &twilio_msg::StartMeta,
+) -> Result<(OrgDb, Option<String>), String> {
+    let params = &start.custom_parameters;
+
+    if let Some(token) = params.get("streamToken") {
+        return match state.signer.verify(token) {
+            Some(Claims::Stream {
+                call_sid,
+                org_id,
+                profile_id,
+                exp,
+            }) => {
+                if call_sid != start.call_sid {
+                    return Err("stream token was issued for another call".into());
+                }
+                if exp < chrono::Utc::now().timestamp() {
+                    return Err("stream token has expired".into());
+                }
+                let odb = state.org_db(&org_id).map_err(|e| e.to_string())?;
+                Ok((odb, profile_id))
+            }
+            _ => Err("invalid stream token".into()),
+        };
+    }
+
+    if let Some(token) = params.get("token") {
+        let Some(Claims::Api { org_id, token_id }) = state.signer.verify(token) else {
+            return Err("invalid API token".into());
+        };
+        let odb = state.org_db(&org_id).map_err(|e| e.to_string())?;
+        return match db::get_api_token(&odb, &token_id).await {
+            Ok(Some(record)) if !record.revoked => Ok((odb, None)),
+            Ok(_) => Err(format!("API token {token_id} is revoked or unknown")),
+            Err(e) => Err(format!("API token lookup failed: {e}")),
+        };
+    }
+
+    Err("no stream token or API token".into())
+}
+
+/// The latest copy of an agent profile for a call, falling back to the
+/// built-in template when the organization has no such profile or Firestore
+/// cannot be reached.
+async fn load_call_profile(state: &AppState, odb: &OrgDb, profile_id: &str) -> Arc<AgentProfile> {
+    match db::get_agent_profile(odb, profile_id).await {
         Ok(Some(profile)) => Arc::new(profile),
         Ok(None) => {
-            tracing::warn!("Agent profile {profile_id} not found; using the startup profile");
-            Arc::new(state.agent_profile.clone())
+            tracing::warn!("Agent profile {profile_id} not found; using the template profile");
+            Arc::new(state.template_profile(""))
         }
         Err(e) => {
             tracing::error!(
-                "Failed to load agent profile {profile_id}: {e}; using the startup profile"
+                "Failed to load agent profile {profile_id}: {e}; using the template profile"
             );
-            Arc::new(state.agent_profile.clone())
+            Arc::new(state.template_profile(""))
         }
     }
 }
@@ -1056,8 +1147,10 @@ struct TurnOutput {
 
 /// Run one assistant turn with tool-use support. Appends the final assistant
 /// text to the shared conversation and returns it. Handles up to 4 tool-execution rounds.
+#[allow(clippy::too_many_arguments)]
 async fn run_tool_loop(
     state: &Arc<AppState>,
+    org: &OrgDb,
     profile: &AgentProfile,
     system_prompt: &str,
     conversation: &Arc<Mutex<Vec<llm::Message>>>,
@@ -1074,6 +1167,7 @@ async fn run_tool_loop(
         let conv_snapshot = conversation.lock().await.clone();
         let ctx = calendar_tools::ToolContext {
             state,
+            org,
             profile,
             call_sid,
             caller_phone,

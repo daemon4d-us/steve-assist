@@ -61,7 +61,11 @@ pub struct DirectWsCaller {
 impl DirectWsCaller {
     /// Connect, send the Twilio `connected` + `start` handshake, and wait for
     /// Steve's opening greeting audio.
-    pub async fn connect(server_ws_url: &str, caller_phone: &str) -> Result<Self, BoxError> {
+    pub async fn connect(
+        server_ws_url: &str,
+        caller_phone: &str,
+        api_token: &str,
+    ) -> Result<Self, BoxError> {
         let (mut ws, _) = connect_async(server_ws_url).await?;
 
         let stream_sid = format!("MZ{}", short_id());
@@ -80,7 +84,7 @@ impl DirectWsCaller {
                 "start": {
                     "callSid": call_sid,
                     "tracks": ["inbound"],
-                    "customParameters": { "callerPhone": caller_phone }
+                    "customParameters": { "callerPhone": caller_phone, "token": api_token }
                 }
             })
             .to_string()

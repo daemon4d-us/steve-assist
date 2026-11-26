@@ -18,7 +18,7 @@ cargo fmt            # Format code
 cargo fmt -- --check # Check formatting without modifying
 ```
 
-Requires a `.env` file with: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS` (path to service account JSON), `GCP_PROJECT_ID`, `LLM_PROVIDER` (`claude` or `nemotron`) with the matching `ANTHROPIC_API_KEY` or `NEBIUS_API_KEY`, `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`, `SERVER_PORT` (default 8080), `MEMORY_DEPTH` (default 5).
+Requires a `.env` file with: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER`, `GOOGLE_APPLICATION_CREDENTIALS` (path to service account JSON), `GCP_PROJECT_ID`, `LLM_PROVIDER` (`claude` or `nemotron`) with the matching `ANTHROPIC_API_KEY` or `NEBIUS_API_KEY`, `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`, `SERVER_PORT` (default 8080), `MEMORY_DEPTH` (default 5). Multi-tenancy settings: `ALLOWED_EMAILS` (platform admins, who may create organizations), `OPEN_SIGNUP` (anyone may create one), `DEFAULT_ORG_ID` (answers numbers that have no `phone_numbers` entry), `APP_SECRET` (token signing key; derived from `TWILIO_AUTH_TOKEN` when unset).
 
 Deploy to the Nebius VM with `deploy/nebius/redeploy.sh` (pushes main, pulls on the VM, rebuilds only the services whose sources changed, reloads Caddy if its config changed, then health-checks both hosts; `--status` only reports, `--all` rebuilds everything, `--no-push` skips the push).
 
@@ -28,8 +28,9 @@ For local dev, use `ngrok http 8080` and set the Twilio webhook to `https://<ngr
 
 ```
 Caller → Twilio (PSTN) → Axum Server (Rust/Tokio)
-                              ├── POST /incoming-call → TwiML <Connect><Stream> + caller phone via Parameter
-                              └── WS /media-stream → bidirectional audio
+                              ├── POST /incoming-call → routes the dialed number to an organization,
+                              │                         TwiML <Connect><Stream> + caller phone + signed stream token
+                              └── WS /media-stream → verifies the token, then bidirectional audio
                                     ├── GCP Speech-to-Text (streaming gRPC, μ-law 8kHz)
                                     ├── Firestore (caller lookup, session/message persistence, memories)
                                     ├── LLM provider (Claude API or Nemotron via Nebius Token Factory)
@@ -38,9 +39,21 @@ Caller → Twilio (PSTN) → Axum Server (Rust/Tokio)
 
 Each inbound call gets its own Tokio task with isolated conversation state.
 
+## Multi-tenancy
+
+The service is multi-tenant: every caller, session, memory, profile, assignment and calendar belongs to one organization. `docs/plans/multitenancy.md` is the plan; phases 1 (trust), 2 (tenancy core) and 7 (migration tool) are implemented, billing and self-serve number provisioning are not.
+
+- **Tenant data is only reachable through `db::OrgDb`**, a Firestore handle scoped to `orgs/{org_id}`. Every tenant function in `services/db.rs` takes one; only the platform collections (`users`, `orgs`, `invites`, `phone_numbers`) take the bare `FirestoreDb`. Never add a tenant query that takes `FirestoreDb`.
+- **Dashboard API** lives under `/api/orgs/:org_id/...`. Handlers take the `OrgContext` extractor (`handlers/auth.rs`), which checks that the signed-in Google user is a member and yields the `OrgDb`. Owner-only actions call `ctx.require_owner()`. `/api/me`, `POST /api/orgs` and `/api/invites/:token[/accept]` are the only endpoints outside an organization (`handlers/orgs.rs`).
+- **Users** are keyed by Google `sub`. People join an organization by creating it or by accepting an invite link bound to their email address.
+- **Twilio webhooks** (`/incoming-call`, `/outbound-call`, `/outbound-call-status`) require a valid `X-Twilio-Signature` (`twilio/signature.rs`).
+- **`/media-stream` trusts nothing in `customParameters` for identity.** The organization comes from a token the server signed (`services/tokens.rs`): the `streamToken` a Twilio webhook put in the TwiML (bound to the call sid, 120 s), or for the Bluetooth bridge and `steve-e2e` an organization API token in `token` (`BRIDGE_TOKEN`), revocable via `orgs/{org}/api_tokens`. A stream without one is closed before any audio is transcribed.
+- **Inbound routing**: `phone_numbers/{e164}` maps the dialed `To` number to an organization and optionally a profile; unmapped numbers go to `DEFAULT_ORG_ID` or are told the number is not in service. Outbound assignments dial from the organization's first number, falling back to `TWILIO_PHONE_NUMBER`.
+- **Google Calendar OAuth** `state` is a signed `{org, label}` token; `/auth/google/start` needs `org=<org-id>` next to `label` and `secret`.
+
 ## Conversation Loop (media_stream handler)
 
-1. On `Start` event: extract caller phone from TwiML custom parameters, look up caller in Firestore, load memories, build dynamic system prompt
+1. On `Start` event: verify the stream or API token to learn the organization, extract caller phone from TwiML custom parameters, look up caller in Firestore, load memories, build dynamic system prompt
 2. Receive Twilio `media` events → decode base64 μ-law → forward to GCP Speech-to-Text
 3. On final transcript → send to the LLM provider with dynamic prompt + full history
 4. For unknown callers: extract name from first transcript via the LLM, save to Firestore
@@ -50,10 +63,25 @@ Each inbound call gets its own Tokio task with isolated conversation state.
 
 ## Firestore Data Model
 
+Platform collections:
+
+- **`users/{google_sub}`** — email, name, `org_ids` (an index; membership documents are the authority)
+- **`orgs/{org_id}`** — name, timezone, created_by
+- **`invites/{token}`** — org_id, email, role, expires_at, accepted_at
+- **`phone_numbers/{e164}`** — org_id, optional profile_id (inbound routing)
+
+Everything else is under `orgs/{org_id}/`:
+
+- **`members/{google_sub}`** — email, role (`owner` or `member`)
+- **`api_tokens/{id}`** — name, revoked (tokens for the bridge and e2e harness)
+- **`agent_profiles/{id}`** — prompts, model, voice; `default` is created with the organization
 - **`callers/{phone}`** — caller profiles (name, first_seen, last_seen, call_count)
 - **`call_sessions/{call_sid}`** — session records (caller_phone, caller_name, started_at, ended_at, summary)
 - **`call_sessions/{call_sid}/messages/{id}`** — individual messages (role, content, timestamp)
 - **`memories/{auto_id}`** — distilled facts from past conversations (caller_phone, call_sid, content, active)
+- **`assignments`, `calendar_tokens`, `bookings`, `bot_call_groups`**
+
+The pre-tenancy top-level collections (`callers`, `call_sessions`, `memories`, `agent_profiles`, ...) are no longer read. `steve-migrate` (`src/bin/steve_migrate.rs`) copies them under an organization: `cargo run --bin steve-migrate -- --org-name "<name>" --owner <email> --phone <e164>` is a dry run, `--apply` performs it. It only adds (existing destination documents are skipped, the old collections are untouched), so it can be re-run. It is the one place that reads tenant collections through a bare `FirestoreDb`.
 
 ## Caller Identification Flow
 
@@ -85,7 +113,7 @@ All audio is **μ-law (PCMU), 8000 Hz, mono**, transported as base64-encoded chu
 - End-of-call processing spawns background tasks for summary generation and memory extraction
 - Caller phone passed from `/incoming-call` to `/media-stream` via TwiML `<Parameter>` (stateless, no shared HashMap needed)
 - Model per agent profile (`agent_profiles.{id}.model`, currently `claude-sonnet-4-6`) with max_tokens=300 for concise spoken responses
-- The agent profile is re-read from Firestore at the start of every call (`load_call_profile` in `media_stream.rs`), so dashboard edits to prompts, model, name or voice apply to the next call without a restart; `AppState.agent_profile` is only the startup fallback
+- The organization's agent profile is re-read from Firestore at the start of every call (`load_call_profile` in `media_stream.rs`), so dashboard edits to prompts, model, name or voice apply to the next call without a restart; the built-in template (`AgentProfile::template`, also the starting profile of a new organization) is the fallback
 - `agent_profiles.{id}.agent_name` is the name the agent introduces itself with. Every prompt field may use `{agent_name}`; if the base prompt doesn't, the server prepends an identity line. It is also passed to caller-name extraction so "Hi Susan" is never filed as the caller's name
 - `agent_profiles.{id}.voice_id` picks the ElevenLabs voice per profile; `ELEVENLABS_VOICE_ID` is only the fallback. The dashboard's voice picker is fed by `GET /api/voices`, which proxies the ElevenLabs voice list
 

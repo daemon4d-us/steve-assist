@@ -1,10 +1,9 @@
 use chrono::{DateTime, Duration, Utc};
-use firestore::FirestoreDb;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::services::db::{self, CalendarTokens};
+use crate::services::db::{self, CalendarTokens, OrgDb};
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const CALENDAR_API: &str = "https://www.googleapis.com/calendar/v3";
@@ -96,7 +95,7 @@ pub async fn validate_refresh_token(
 
 /// Get a valid access token for the given label, refreshing if expired.
 pub async fn get_valid_access_token(
-    db: &FirestoreDb,
+    db: &OrgDb,
     client_id: &str,
     client_secret: &str,
     label: &str,
@@ -251,7 +250,7 @@ pub async fn free_busy(
 
 /// Pull busy intervals from every stored calendar account and merge overlapping ones.
 pub async fn combined_busy(
-    db: &FirestoreDb,
+    db: &OrgDb,
     client_id: &str,
     client_secret: &str,
     time_min: DateTime<Utc>,

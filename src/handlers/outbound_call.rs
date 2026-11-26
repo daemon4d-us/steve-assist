@@ -6,21 +6,32 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse};
 
+use chrono::Utc;
+
 use crate::services::db;
+use crate::services::tokens::{Claims, STREAM_TOKEN_TTL_SECS};
 use crate::state::AppState;
+use crate::twilio::xml_escape;
 
 #[derive(serde::Deserialize)]
 pub struct OutboundCallParams {
+    pub org_id: String,
     pub assignment_id: String,
     pub contact_index: usize,
 }
 
-/// TwiML handler called by Twilio when an outbound call connects.
+/// TwiML handler called by Twilio when an outbound call connects. The query
+/// string is covered by the Twilio signature, so `org_id` is the one the
+/// scheduler put there.
 pub async fn outbound_call(
     State(state): State<Arc<AppState>>,
     Query(params): Query<OutboundCallParams>,
+    Form(form): Form<HashMap<String, String>>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let assignment = db::get_assignment(&state.firestore_db, &params.assignment_id)
+    let odb = state
+        .org_db(&params.org_id)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let assignment = db::get_assignment(&odb, &params.assignment_id)
         .await
         .map_err(|e| {
             tracing::error!("Failed to load assignment: {e}");
@@ -45,6 +56,12 @@ pub async fn outbound_call(
 
     let contact_name = contact.name.clone().unwrap_or_default();
     let host = &state.server_host;
+    let token = state.signer.sign(&Claims::Stream {
+        call_sid: form.get("CallSid").cloned().unwrap_or_default(),
+        org_id: params.org_id.clone(),
+        profile_id: None,
+        exp: Utc::now().timestamp() + STREAM_TOKEN_TTL_SECS,
+    });
 
     let twiml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -57,15 +74,17 @@ pub async fn outbound_call(
             <Parameter name="contactName" value="{}" />
             <Parameter name="contactPhone" value="{}" />
             <Parameter name="profileId" value="{}" />
+            <Parameter name="streamToken" value="{}" />
         </Stream>
     </Connect>
 </Response>"#,
-        params.assignment_id,
+        xml_escape(&params.assignment_id),
         params.contact_index,
-        assignment.objective,
-        contact_name,
-        contact.phone,
-        assignment.profile_id,
+        xml_escape(&assignment.objective),
+        xml_escape(&contact_name),
+        xml_escape(&contact.phone),
+        xml_escape(&assignment.profile_id),
+        xml_escape(&token),
     );
 
     Ok(Html(twiml))
@@ -73,6 +92,7 @@ pub async fn outbound_call(
 
 #[derive(serde::Deserialize)]
 pub struct CallStatusParams {
+    pub org_id: String,
     pub assignment_id: String,
     pub contact_index: usize,
 }
@@ -95,7 +115,9 @@ pub async fn outbound_call_status(
     let failed_statuses = ["busy", "no-answer", "failed", "canceled"];
 
     if failed_statuses.contains(&call_status) || call_status == "completed" {
-        let db = state.firestore_db.clone();
+        let Ok(db) = state.org_db(&params.org_id) else {
+            return StatusCode::BAD_REQUEST;
+        };
         let aid = params.assignment_id.clone();
         let cidx = params.contact_index;
         let status = if failed_statuses.contains(&call_status) {

@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from "react";
 import type { ProfileListItem, AgentProfile } from "../types";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
+import { orgUrl } from "../api";
 
 export function useProfiles(token: string | null) {
   const [profiles, setProfiles] = useState<ProfileListItem[]>([]);
@@ -16,7 +16,7 @@ export function useProfiles(token: string | null) {
       setLoading(true);
       setError(null);
       try {
-        const res = await window.fetch(`${API_BASE}/api/profiles`, {
+        const res = await window.fetch(orgUrl("/profiles"), {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -50,7 +50,7 @@ export function useProfile(token: string | null, profileId: string | null) {
       setLoading(true);
       setError(null);
       try {
-        const res = await window.fetch(`${API_BASE}/api/profiles/${profileId}`, {
+        const res = await window.fetch(orgUrl(`/profiles/${profileId}`), {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -72,7 +72,7 @@ export function useProfile(token: string | null, profileId: string | null) {
     setSaving(true);
     setError(null);
     try {
-      const res = await window.fetch(`${API_BASE}/api/profiles/${profileId}`, {
+      const res = await window.fetch(orgUrl(`/profiles/${profileId}`), {
         method: "PUT",
         headers: {
           Authorization: `Bearer ${token}`,

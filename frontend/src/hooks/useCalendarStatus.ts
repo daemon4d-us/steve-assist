@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from "react";
 import type { CalendarConfigStatus } from "../types";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
+import { orgUrl } from "../api";
 
 export function useCalendarStatus(token: string | null) {
   const [status, setStatus] = useState<CalendarConfigStatus | null>(null);
@@ -17,7 +17,7 @@ export function useCalendarStatus(token: string | null) {
       setLoading(true);
       setError(null);
       try {
-        const res = await window.fetch(`${API_BASE}/api/calendar/status`, {
+        const res = await window.fetch(orgUrl("/calendar/status"), {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -38,7 +38,7 @@ export function useCalendarStatus(token: string | null) {
 
   const reauth = useCallback(async (label: string) => {
     if (!token) return;
-    const res = await window.fetch(`${API_BASE}/api/calendar/reauth`, {
+    const res = await window.fetch(orgUrl("/calendar/reauth"), {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,

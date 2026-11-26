@@ -23,7 +23,40 @@ pub async fn run(state: Arc<AppState>) {
 async fn check_and_execute(
     state: &AppState,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let assignments = db::list_due_assignments(&state.firestore_db).await?;
+    for org in db::list_orgs(&state.firestore_db).await? {
+        let odb = state.org_db(&org.id)?;
+        if let Err(e) = run_org(state, &odb).await {
+            tracing::error!("Scheduler error for organization {}: {e}", org.id);
+        }
+    }
+    Ok(())
+}
+
+/// The number an organization's outbound calls come from: its own first
+/// number, or the platform number when it has none yet.
+async fn caller_id(state: &AppState, odb: &db::OrgDb) -> String {
+    match db::list_phone_numbers(odb).await {
+        Ok(numbers) => numbers
+            .into_iter()
+            .next()
+            .map(|n| n.number)
+            .unwrap_or_else(|| state.twilio_phone_number.clone()),
+        Err(e) => {
+            tracing::error!("Failed to list numbers for {}: {e}", odb.org_id());
+            state.twilio_phone_number.clone()
+        }
+    }
+}
+
+async fn run_org(
+    state: &AppState,
+    odb: &db::OrgDb,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let assignments = db::list_due_assignments(odb).await?;
+    if assignments.is_empty() {
+        return Ok(());
+    }
+    let from = caller_id(state, odb).await;
 
     for mut assignment in assignments {
         tracing::info!(
@@ -33,7 +66,7 @@ async fn check_and_execute(
         );
 
         assignment.status = "in_progress".to_string();
-        db::update_assignment(&state.firestore_db, &assignment.id, &assignment).await?;
+        db::update_assignment(odb, &assignment.id, &assignment).await?;
 
         let now = Utc::now();
 
@@ -59,7 +92,16 @@ async fn check_and_execute(
             }
 
             // Initiate the call
-            match initiate_outbound_call(state, &assignment.id, idx, &contact.phone).await {
+            match initiate_outbound_call(
+                state,
+                odb.org_id(),
+                &from,
+                &assignment.id,
+                idx,
+                &contact.phone,
+            )
+            .await
+            {
                 Ok(call_sid) => {
                     tracing::info!(
                         "Initiated call to {} (assignment={}, contact={}): sid={}",
@@ -93,7 +135,7 @@ async fn check_and_execute(
             assignment.status = "completed".to_string();
         }
 
-        db::update_assignment(&state.firestore_db, &assignment.id, &assignment).await?;
+        db::update_assignment(odb, &assignment.id, &assignment).await?;
     }
 
     Ok(())
@@ -101,6 +143,8 @@ async fn check_and_execute(
 
 async fn initiate_outbound_call(
     state: &AppState,
+    org_id: &str,
+    from: &str,
     assignment_id: &str,
     contact_index: usize,
     to_phone: &str,
@@ -108,16 +152,16 @@ async fn initiate_outbound_call(
     let client = reqwest::Client::new();
 
     let twiml_url = format!(
-        "https://{}/outbound-call?assignment_id={}&contact_index={}",
-        state.server_host, assignment_id, contact_index
+        "https://{}/outbound-call?org_id={}&assignment_id={}&contact_index={}",
+        state.server_host, org_id, assignment_id, contact_index
     );
     let status_url = format!(
-        "https://{}/outbound-call-status?assignment_id={}&contact_index={}",
-        state.server_host, assignment_id, contact_index
+        "https://{}/outbound-call-status?org_id={}&assignment_id={}&contact_index={}",
+        state.server_host, org_id, assignment_id, contact_index
     );
 
     let params = [
-        ("From", state.twilio_phone_number.as_str()),
+        ("From", from),
         ("To", to_phone),
         ("Url", &twiml_url),
         ("Method", "POST"),

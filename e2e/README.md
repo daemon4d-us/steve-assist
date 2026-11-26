@@ -10,8 +10,13 @@ fast Steve answers each turn, and asserts the functional outcomes in Firestore.
 2. In another shell:
 
    ```bash
-   cargo run --bin steve-e2e -- --scenarios e2e/scenarios
+   cargo run --bin steve-e2e -- --scenarios e2e/scenarios --org <org-id>
    ```
+
+   The calls run inside one organization: `--org`, or `E2E_ORG_ID`, or the
+   server's `DEFAULT_ORG_ID`. The harness must share the server's `.env`
+   (`APP_SECRET` / `TWILIO_AUTH_TOKEN`), because it issues itself an API token
+   for that organization, which the server checks on every stream.
 
 Reports are written to `e2e-report/results.json` and `e2e-report/report.md`.
 The process exits non-zero if any assertion fails, so it works as a CI gate.

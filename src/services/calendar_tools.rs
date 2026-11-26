@@ -11,11 +11,14 @@ use crate::state::AppState;
 
 /// Returns the list of LLM tool definitions if calendar access is configured
 /// and at least one account has tokens stored. Returns empty vec otherwise.
-pub async fn available_tools(state: &Arc<AppState>) -> Vec<crate::services::llm::Tool> {
+pub async fn available_tools(
+    state: &Arc<AppState>,
+    org: &db::OrgDb,
+) -> Vec<crate::services::llm::Tool> {
     if state.google_oauth.is_none() {
         return Vec::new();
     }
-    match db::list_calendar_tokens(&state.firestore_db).await {
+    match db::list_calendar_tokens(org).await {
         Ok(tokens) if !tokens.is_empty() => build_tool_definitions(),
         _ => Vec::new(),
     }
@@ -128,6 +131,8 @@ fn build_tool_definitions() -> Vec<crate::services::llm::Tool> {
 
 pub struct ToolContext<'a> {
     pub state: &'a Arc<AppState>,
+    /// The organization whose calendars and bookings this call works with.
+    pub org: &'a db::OrgDb,
     pub profile: &'a AgentProfile,
     pub call_sid: &'a str,
     pub caller_phone: &'a str,
@@ -170,15 +175,10 @@ async fn check_availability(ctx: &ToolContext<'_>, input: &Value) -> Result<Valu
         .as_ref()
         .ok_or("Calendar not configured")?;
 
-    let busy = google_calendar::combined_busy(
-        &ctx.state.firestore_db,
-        &cfg.client_id,
-        &cfg.client_secret,
-        start,
-        end,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let busy =
+        google_calendar::combined_busy(ctx.org, &cfg.client_id, &cfg.client_secret, start, end)
+            .await
+            .map_err(|e| e.to_string())?;
 
     let busy_json: Vec<Value> = busy
         .into_iter()
@@ -225,7 +225,7 @@ async fn suggest_slots(ctx: &ToolContext<'_>, input: &Value) -> Result<Value, St
         .ok_or("Calendar not configured")?;
 
     let busy = google_calendar::combined_busy(
-        &ctx.state.firestore_db,
+        ctx.org,
         &cfg.client_id,
         &cfg.client_secret,
         earliest,
@@ -407,14 +407,10 @@ async fn book_meeting(ctx: &ToolContext<'_>, input: &Value) -> Result<Value, Str
 
     // Always book to "personal"
     let label = "personal";
-    let tokens = google_calendar::get_valid_access_token(
-        &ctx.state.firestore_db,
-        &cfg.client_id,
-        &cfg.client_secret,
-        label,
-    )
-    .await
-    .map_err(|e| format!("No personal calendar connected: {e}"))?;
+    let tokens =
+        google_calendar::get_valid_access_token(ctx.org, &cfg.client_id, &cfg.client_secret, label)
+            .await
+            .map_err(|e| format!("No personal calendar connected: {e}"))?;
 
     // Always target the authenticated user's primary calendar. `primary` is
     // Google's alias for that. The stored calendar_ids list may include
@@ -446,7 +442,7 @@ async fn book_meeting(ctx: &ToolContext<'_>, input: &Value) -> Result<Value, Str
         attendee_email: attendee_email.clone(),
         created_at: Utc::now(),
     };
-    let db = ctx.state.firestore_db.clone();
+    let db = ctx.org.clone();
     tokio::spawn(async move {
         if let Err(e) = db::save_booking(&db, &record).await {
             tracing::error!("Failed to save booking audit: {e}");

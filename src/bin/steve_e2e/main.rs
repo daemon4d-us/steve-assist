@@ -22,7 +22,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use firestore::FirestoreDb;
+use steve_assist::services::db::OrgDb;
+use steve_assist::services::tokens::{Claims, Signer};
 use steve_assist::services::{db, elevenlabs};
 
 use caller::{Caller, DirectWsCaller};
@@ -35,6 +36,7 @@ struct Args {
     server: String,
     out_dir: PathBuf,
     cache_dir: PathBuf,
+    org: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -42,6 +44,7 @@ fn parse_args() -> Result<Args, String> {
     let mut server = "ws://127.0.0.1:8080/media-stream".to_string();
     let mut out_dir = PathBuf::from("e2e-report");
     let mut cache_dir = std::env::temp_dir().join("steve-e2e-cache");
+    let mut org = None;
 
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -51,6 +54,7 @@ fn parse_args() -> Result<Args, String> {
             "--server" => server = next()?,
             "--out-dir" => out_dir = PathBuf::from(next()?),
             "--cache-dir" => cache_dir = PathBuf::from(next()?),
+            "--org" => org = Some(next()?),
             "-h" | "--help" => return Err("help".to_string()),
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -60,6 +64,7 @@ fn parse_args() -> Result<Args, String> {
         server,
         out_dir,
         cache_dir,
+        org,
     })
 }
 
@@ -75,7 +80,7 @@ async fn main() {
         Err(e) => {
             eprintln!(
                 "steve-e2e: {e}\n\nUsage: steve-e2e --scenarios <file-or-dir> \
-                [--server <ws-url>] [--out-dir <dir>] [--cache-dir <dir>]"
+                [--server <ws-url>] [--org <org-id>] [--out-dir <dir>] [--cache-dir <dir>]"
             );
             std::process::exit(2);
         }
@@ -95,7 +100,40 @@ async fn run(args: Args) -> Result<(), BoxError> {
         std::env::var("ELEVENLABS_VOICE_ID").map_err(|_| "ELEVENLABS_VOICE_ID must be set")?;
     let provider = std::env::var("LLM_PROVIDER").unwrap_or_else(|_| "claude".to_string());
 
-    let firestore = db::init(&project_id).await?;
+    // The organization the scripted calls run in: --org, E2E_ORG_ID, or the
+    // deployment's DEFAULT_ORG_ID.
+    let org_id = args
+        .org
+        .clone()
+        .or_else(|| std::env::var("E2E_ORG_ID").ok())
+        .or_else(|| std::env::var("DEFAULT_ORG_ID").ok())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("no organization: pass --org or set E2E_ORG_ID / DEFAULT_ORG_ID")?;
+    let global = db::init(&project_id).await?;
+    if db::get_org(&global, &org_id).await?.is_none() {
+        return Err(format!("organization {org_id:?} does not exist").into());
+    }
+    let firestore = OrgDb::new(&global, &org_id)?;
+
+    // The harness shares the server's environment, so it can issue itself an
+    // API token for the organization: a record the server will find, signed
+    // with the same key.
+    const TOKEN_ID: &str = "e2e-harness";
+    db::put_api_token(
+        &firestore,
+        &db::ApiToken {
+            id: TOKEN_ID.to_string(),
+            name: "steve-e2e harness".to_string(),
+            created_by: "steve-e2e".to_string(),
+            created_at: chrono::Utc::now(),
+            revoked: false,
+        },
+    )
+    .await?;
+    let api_token = Signer::from_env().sign(&Claims::Api {
+        org_id: org_id.clone(),
+        token_id: TOKEN_ID.to_string(),
+    });
     std::fs::create_dir_all(&args.cache_dir)?;
 
     let scenarios = load_scenarios(&args.scenarios)?;
@@ -110,6 +148,7 @@ async fn run(args: Args) -> Result<(), BoxError> {
 
     let ctx = Ctx {
         firestore,
+        api_token,
         el_key,
         el_voice,
         cache_dir: args.cache_dir,
@@ -143,7 +182,8 @@ async fn run(args: Args) -> Result<(), BoxError> {
 }
 
 struct Ctx {
-    firestore: FirestoreDb,
+    firestore: OrgDb,
+    api_token: String,
     el_key: String,
     el_voice: String,
     cache_dir: PathBuf,
@@ -176,7 +216,7 @@ async fn run_scenario_inner(ctx: &Ctx, sc: &Scenario) -> Result<ScenarioResult, 
         );
     }
 
-    let mut call = DirectWsCaller::connect(&ctx.server, &sc.caller_phone).await?;
+    let mut call = DirectWsCaller::connect(&ctx.server, &sc.caller_phone, &ctx.api_token).await?;
     let call_sid = call.call_sid().to_string();
     let greeting_latency_ms = call.greeting_latency_ms();
 
@@ -226,7 +266,7 @@ impl Ctx {
 /// Poll for the assistant's turns to appear, up to ~30 s, so summary/memory
 /// background tasks have time to complete.
 async fn wait_for_messages(
-    db_conn: &FirestoreDb,
+    db_conn: &OrgDb,
     call_sid: &str,
 ) -> Result<Vec<db::CallMessage>, BoxError> {
     let mut messages = Vec::new();
