@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 
-use crate::services::db;
+use crate::services::{billing, db};
 use crate::state::AppState;
 
 const RETRY_DELAYS_SECS: [i64; 3] = [300, 900, 1800]; // 5min, 15min, 30min
@@ -23,7 +23,13 @@ pub async fn run(state: Arc<AppState>) {
 async fn check_and_execute(
     state: &AppState,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let billing_enabled = state.billing_enabled();
     for org in db::list_orgs(&state.firestore_db).await? {
+        // Assignments of an organization that may not dial stay pending and
+        // go out once it may again.
+        if !billing::entitlement(&org.billing, billing_enabled).outbound {
+            continue;
+        }
         let odb = state.org_db(&org.id)?;
         if let Err(e) = run_org(state, &odb).await {
             tracing::error!("Scheduler error for organization {}: {e}", org.id);

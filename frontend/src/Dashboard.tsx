@@ -7,6 +7,7 @@ import { AssignmentsList } from "./components/AssignmentsList";
 import { AssignmentEditor } from "./components/AssignmentEditor";
 import { BotGroupsList } from "./components/BotGroupsList";
 import { CalendarStatusBanner } from "./components/CalendarStatusBanner";
+import { BillingBanner } from "./components/BillingBanner";
 import { useSessions } from "./hooks/useSessions";
 import { useProfiles } from "./hooks/useProfiles";
 import { useVoices } from "./hooks/useVoices";
@@ -183,6 +184,10 @@ export function Dashboard({
           </nav>
         </div>
       </header>
+      <BillingBanner
+        token={token}
+        isOwner={orgs.find((o) => o.id === orgId)?.role === "owner"}
+      />
       <CalendarStatusBanner
         status={calendarStatus}
         loading={calendarLoading}

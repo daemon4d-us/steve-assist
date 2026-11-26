@@ -27,8 +27,15 @@ async fn main() {
 
     // Browser origin of the dashboard frontend; each deployment (Cloud Run, Nebius VM)
     // serves its dashboard from a different host.
-    let dashboard_origin = std::env::var("DASHBOARD_ORIGIN")
-        .unwrap_or_else(|_| "https://dashboard.steve.creativecaptains.com".to_string());
+    let dashboard_origin = state.dashboard_origin.clone();
+    tracing::info!(
+        "Billing: {}",
+        if state.billing_enabled() {
+            "Stripe"
+        } else {
+            "off (no STRIPE_API_KEY)"
+        }
+    );
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::exact(dashboard_origin.parse().unwrap_or_else(
             |e| panic!("invalid DASHBOARD_ORIGIN {dashboard_origin:?}: {e}"),
@@ -88,7 +95,13 @@ async fn main() {
         )
         .route("/calendar/status", get(handlers::api::list_calendar_status))
         .route("/calendar/reauth", post(handlers::api::calendar_reauth_url))
-        .route("/bot-groups", get(handlers::api::list_bot_groups));
+        .route("/bot-groups", get(handlers::api::list_bot_groups))
+        .route("/billing", get(handlers::billing::get_billing))
+        .route(
+            "/billing/checkout",
+            post(handlers::billing::create_checkout),
+        )
+        .route("/billing/portal", post(handlers::billing::create_portal));
 
     let api_routes = Router::new()
         .route("/api/me", get(handlers::orgs::me))
@@ -124,6 +137,8 @@ async fn main() {
 
     let app = Router::new()
         .route("/media-stream", any(handlers::media_stream::media_stream))
+        // Authenticated by Stripe's signature over the raw body.
+        .route("/stripe/webhook", post(handlers::billing::webhook))
         .route("/auth/google/start", get(handlers::google_auth::start))
         .route(
             "/auth/google/callback",

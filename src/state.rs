@@ -5,6 +5,7 @@ use firestore::FirestoreDb;
 
 use crate::services::db::{self, AgentProfile, OrgDb};
 use crate::services::llm::{self, LlmProvider};
+use crate::services::stripe::StripeClient;
 use crate::services::tokens::Signer;
 
 pub struct GoogleOAuthConfig {
@@ -37,6 +38,12 @@ pub struct AppState {
     pub twilio_phone_number: String,
     pub server_host: String,
     pub google_oauth: Option<GoogleOAuthConfig>,
+    /// Browser origin of the dashboard (`DASHBOARD_ORIGIN`): the CORS origin
+    /// and where Stripe sends people back to.
+    pub dashboard_origin: String,
+    /// Stripe billing. `None` (no `STRIPE_API_KEY`) means nothing is billed
+    /// and no organization is ever limited.
+    pub stripe: Option<StripeClient>,
 }
 
 impl AppState {
@@ -95,6 +102,11 @@ impl AppState {
                 .filter(|s| db::is_valid_id(s)),
             signer: Signer::from_env(),
             google_oauth: load_google_oauth(),
+            dashboard_origin: env::var("DASHBOARD_ORIGIN")
+                .unwrap_or_else(|_| "https://dashboard.steve.creativecaptains.com".to_string())
+                .trim_end_matches('/')
+                .to_string(),
+            stripe: StripeClient::from_env(),
         }
     }
 }

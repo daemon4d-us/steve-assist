@@ -1,4 +1,5 @@
 pub mod assistant;
+pub mod billing;
 pub mod calendar_tools;
 pub mod call_control;
 pub mod db;
@@ -9,4 +10,5 @@ pub mod google_stt;
 pub mod llm;
 pub mod scheduler;
 pub mod speech;
+pub mod stripe;
 pub mod tokens;

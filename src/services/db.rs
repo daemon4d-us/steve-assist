@@ -7,6 +7,8 @@ const USERS_COLLECTION: &str = "users";
 const ORGS_COLLECTION: &str = "orgs";
 const INVITES_COLLECTION: &str = "invites";
 const PHONE_NUMBERS_COLLECTION: &str = "phone_numbers";
+const STRIPE_CUSTOMERS_COLLECTION: &str = "stripe_customers";
+const STRIPE_EVENTS_COLLECTION: &str = "stripe_events";
 
 // Collections that live under `orgs/{org_id}/`. Every function that touches
 // them takes an `OrgDb`, so tenant data cannot be read without naming the org.
@@ -117,13 +119,34 @@ pub struct Org {
     pub billing: OrgBilling,
 }
 
-/// Billing state of an organization. Only the exemption exists so far; the
-/// Stripe fields arrive with the billing phase.
+/// Billing state of an organization, mirrored from Stripe by
+/// `services::billing`. Stripe is the authority; this copy exists so that
+/// answering a call never waits on Stripe.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OrgBilling {
     /// Never charged and never limited: the platform operator's own org.
     #[serde(default)]
     pub exempt: bool,
+    #[serde(default)]
+    pub stripe_customer_id: Option<String>,
+    #[serde(default)]
+    pub stripe_subscription_id: Option<String>,
+    /// Stripe's subscription status (`trialing`, `active`, `past_due`,
+    /// `canceled`, ...). `None` until the organization first subscribes.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub trial_end: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub current_period_end: Option<DateTime<Utc>>,
+    /// The subscription is set to end at `current_period_end`.
+    #[serde(default)]
+    pub cancel_at_period_end: bool,
+    /// Set on a dispute or fraud warning; cleared by hand after review.
+    #[serde(default)]
+    pub outbound_suspended: bool,
+    #[serde(default)]
+    pub synced_at: Option<DateTime<Utc>>,
 }
 
 pub const ROLE_OWNER: &str = "owner";
@@ -288,6 +311,117 @@ pub async fn insert_org(db: &FirestoreDb, org: &Org) -> DbResult<OrgDb> {
         .execute()
         .await?;
     Ok(odb)
+}
+
+/// Change an organization's billing state. Returns the new state, or `None`
+/// if the organization does not exist.
+pub async fn update_org_billing(
+    db: &FirestoreDb,
+    org_id: &str,
+    change: impl FnOnce(&mut OrgBilling),
+) -> DbResult<Option<OrgBilling>> {
+    let Some(mut org) = get_org(db, org_id).await? else {
+        return Ok(None);
+    };
+    change(&mut org.billing);
+    let _: Org = db
+        .fluent()
+        .update()
+        .in_col(ORGS_COLLECTION)
+        .document_id(org_id)
+        .object(&org)
+        .execute()
+        .await?;
+    Ok(Some(org.billing))
+}
+
+// --- Stripe bookkeeping ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StripeCustomer {
+    org_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StripeEvent {
+    event_type: String,
+    processed_at: DateTime<Utc>,
+}
+
+/// The organization a Stripe customer belongs to. Webhook events are mapped
+/// to organizations through this table, never through event metadata.
+pub async fn get_stripe_customer_org(
+    db: &FirestoreDb,
+    customer_id: &str,
+) -> DbResult<Option<String>> {
+    if !is_valid_id(customer_id) {
+        return Ok(None);
+    }
+    let entry: Option<StripeCustomer> = db
+        .fluent()
+        .select()
+        .by_id_in(STRIPE_CUSTOMERS_COLLECTION)
+        .obj()
+        .one(customer_id)
+        .await?;
+    Ok(entry.map(|e| e.org_id))
+}
+
+pub async fn put_stripe_customer(
+    db: &FirestoreDb,
+    customer_id: &str,
+    org_id: &str,
+) -> DbResult<()> {
+    if !is_valid_id(customer_id) {
+        return Err(format!("unusable Stripe customer id {customer_id:?}").into());
+    }
+    let _: StripeCustomer = db
+        .fluent()
+        .update()
+        .in_col(STRIPE_CUSTOMERS_COLLECTION)
+        .document_id(customer_id)
+        .object(&StripeCustomer {
+            org_id: org_id.to_string(),
+        })
+        .execute()
+        .await?;
+    Ok(())
+}
+
+pub async fn stripe_event_processed(db: &FirestoreDb, event_id: &str) -> DbResult<bool> {
+    if !is_valid_id(event_id) {
+        return Ok(false);
+    }
+    let entry: Option<StripeEvent> = db
+        .fluent()
+        .select()
+        .by_id_in(STRIPE_EVENTS_COLLECTION)
+        .obj()
+        .one(event_id)
+        .await?;
+    Ok(entry.is_some())
+}
+
+pub async fn mark_stripe_event_processed(
+    db: &FirestoreDb,
+    event_id: &str,
+    event_type: &str,
+) -> DbResult<()> {
+    if !is_valid_id(event_id) {
+        return Ok(());
+    }
+    let _: StripeEvent = db
+        .fluent()
+        .update()
+        .in_col(STRIPE_EVENTS_COLLECTION)
+        .document_id(event_id)
+        .object(&StripeEvent {
+            event_type: event_type.to_string(),
+            processed_at: Utc::now(),
+        })
+        .execute()
+        .await?;
+    Ok(())
 }
 
 /// The user who signed in with this email address, if they ever have.

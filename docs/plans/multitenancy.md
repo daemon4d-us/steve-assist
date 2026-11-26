@@ -130,6 +130,13 @@ verified. A minimal dashboard shell (org creation, switcher, invite
 acceptance) was pulled forward from phase 5. The old top-level collections
 are still in Firestore, unread; delete them once nothing is missed.
 
+Phase 3 (billing) is implemented but not switched on: no Stripe keys are set
+on the VM. It was built against a Stripe sandbox; the Stripe client and the
+webhook signature check were verified against the sandbox, the full
+Checkout → webhook → Firestore path was not run. Two things moved to phase 4:
+minute metering, and limiting trial outbound calls to verified numbers. The
+Stripe customer is created at the first Checkout, not with the organization.
+
 1. **Close the trust gaps.** Validate `X-Twilio-Signature` on `/incoming-call`,
    `/outbound-call` and `/outbound-call-status`. The TwiML carries a
    short-lived HMAC token over `call_sid + org_id`, verified by `/media-stream`

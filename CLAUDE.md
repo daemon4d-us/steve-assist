@@ -18,7 +18,7 @@ cargo fmt            # Format code
 cargo fmt -- --check # Check formatting without modifying
 ```
 
-Requires a `.env` file with: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER`, `GOOGLE_APPLICATION_CREDENTIALS` (path to service account JSON), `GCP_PROJECT_ID`, `LLM_PROVIDER` (`claude` or `nemotron`) with the matching `ANTHROPIC_API_KEY` or `NEBIUS_API_KEY`, `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`, `SERVER_PORT` (default 8080), `MEMORY_DEPTH` (default 5). Multi-tenancy settings: `ALLOWED_EMAILS` (platform admins, who may create organizations), `OPEN_SIGNUP` (anyone may create one), `DEFAULT_ORG_ID` (answers numbers that have no `phone_numbers` entry), `APP_SECRET` (token signing key; derived from `TWILIO_AUTH_TOKEN` when unset).
+Requires a `.env` file with: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER`, `GOOGLE_APPLICATION_CREDENTIALS` (path to service account JSON), `GCP_PROJECT_ID`, `LLM_PROVIDER` (`claude` or `nemotron`) with the matching `ANTHROPIC_API_KEY` or `NEBIUS_API_KEY`, `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`, `SERVER_PORT` (default 8080), `MEMORY_DEPTH` (default 5). Multi-tenancy settings: `ALLOWED_EMAILS` (platform admins, who may create organizations), `OPEN_SIGNUP` (anyone may create one), `DEFAULT_ORG_ID` (answers numbers that have no `phone_numbers` entry), `APP_SECRET` (token signing key; derived from `TWILIO_AUTH_TOKEN` when unset). Billing settings, all optional: `STRIPE_API_KEY` (restricted key; unset means billing is off and nothing is limited), `STRIPE_PRICE_ID`, `STRIPE_WEBHOOK_SECRET`.
 
 Deploy to the Nebius VM with `deploy/nebius/redeploy.sh` (pushes main, pulls on the VM, rebuilds only the services whose sources changed, reloads Caddy if its config changed, then health-checks both hosts; `--status` only reports, `--all` rebuilds everything, `--no-push` skips the push).
 
@@ -41,7 +41,7 @@ Each inbound call gets its own Tokio task with isolated conversation state.
 
 ## Multi-tenancy
 
-The service is multi-tenant: every caller, session, memory, profile, assignment and calendar belongs to one organization. `docs/plans/multitenancy.md` is the plan; phases 1 (trust), 2 (tenancy core) and 7 (migration tool) are implemented, billing and self-serve number provisioning are not.
+The service is multi-tenant: every caller, session, memory, profile, assignment and calendar belongs to one organization. `docs/plans/multitenancy.md` is the plan; phases 1 (trust), 2 (tenancy core), 3 (billing) and 7 (migration tool) are implemented; self-serve number provisioning and call-minute metering are not.
 
 - **Tenant data is only reachable through `db::OrgDb`**, a Firestore handle scoped to `orgs/{org_id}`. Every tenant function in `services/db.rs` takes one; only the platform collections (`users`, `orgs`, `invites`, `phone_numbers`) take the bare `FirestoreDb`. Never add a tenant query that takes `FirestoreDb`.
 - **Dashboard API** lives under `/api/orgs/:org_id/...`. Handlers take the `OrgContext` extractor (`handlers/auth.rs`), which checks that the signed-in Google user is a member and yields the `OrgDb`. Owner-only actions call `ctx.require_owner()`. `/api/me`, `POST /api/orgs` and `/api/invites/:token[/accept]` are the only endpoints outside an organization (`handlers/orgs.rs`).
@@ -50,6 +50,17 @@ The service is multi-tenant: every caller, session, memory, profile, assignment 
 - **`/media-stream` trusts nothing in `customParameters` for identity.** The organization comes from a token the server signed (`services/tokens.rs`): the `streamToken` a Twilio webhook put in the TwiML (bound to the call sid, 120 s), or for the Bluetooth bridge and `steve-e2e` an organization API token in `token` (`BRIDGE_TOKEN`), revocable via `orgs/{org}/api_tokens`. A stream without one is closed before any audio is transcribed.
 - **Inbound routing**: `phone_numbers/{e164}` maps the dialed `To` number to an organization and optionally a profile; unmapped numbers go to `DEFAULT_ORG_ID` or are told the number is not in service. Outbound assignments dial from the organization's first number, falling back to `TWILIO_PHONE_NUMBER`.
 - **Google Calendar OAuth** `state` is a signed `{org, label}` token; `/auth/google/start` needs `org=<org-id>` next to `label` and `secret`.
+
+## Billing
+
+Stripe subscriptions, one per organization: 100 USD/month after a 7-day trial with the card collected up front. Off unless `STRIPE_API_KEY` is set.
+
+- `services/stripe.rs` is a small `reqwest` client (customers, Checkout and Customer Portal sessions, subscription lookup, webhook signature check) pinned to one API version. `payment_method_types` is never sent.
+- `services/billing.rs` holds the entitlement table (`entitlement()`): what an organization may do for each subscription status. It is read in three places: `/incoming-call` (no subscription → "not in service"), the scheduler (no outbound calls), and the `OrgContext` extractor (dashboard is read-only, 402 on writes, except the two billing hand-offs). Organizations with `billing.exempt` are never limited.
+- **Stripe is the authority.** `orgs/{id}.billing` is a copy. Every webhook event, and the dashboard on return from Checkout, only triggers `billing::sync_org`, which re-reads the customer's subscription from Stripe; nothing is taken from the event payload except the customer or charge id. Never write `billing.status` from anywhere else.
+- `POST /stripe/webhook` verifies `Stripe-Signature` over the raw body, deduplicates through `stripe_events/{event_id}`, and maps the event to an organization through `stripe_customers/{customer_id}`, not through metadata. It answers 200 only after the event was acted on.
+- Dashboard endpoints (`handlers/billing.rs`): `GET /billing`, owner-only `POST /billing/checkout` and `POST /billing/portal`, each returning a Stripe URL to redirect to.
+- The minute caps in the entitlement (60 in trial, 500 paid) are reported but not enforced yet.
 
 ## Conversation Loop (media_stream handler)
 
@@ -66,9 +77,11 @@ The service is multi-tenant: every caller, session, memory, profile, assignment 
 Platform collections:
 
 - **`users/{google_sub}`** — email, name, `org_ids` (an index; membership documents are the authority)
-- **`orgs/{org_id}`** — name, timezone, created_by
+- **`orgs/{org_id}`** — name, timezone, created_by, `billing` (exempt, Stripe ids, status, trial_end, current_period_end)
 - **`invites/{token}`** — org_id, email, role, expires_at, accepted_at
 - **`phone_numbers/{e164}`** — org_id, optional profile_id (inbound routing)
+- **`stripe_customers/{customer_id}`** — org_id (webhook → organization lookup)
+- **`stripe_events/{event_id}`** — processed webhook events (idempotency)
 
 Everything else is under `orgs/{org_id}/`:
 

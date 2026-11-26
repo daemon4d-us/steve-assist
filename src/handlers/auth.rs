@@ -153,6 +153,20 @@ impl FromRequestParts<Arc<AppState>> for OrgContext {
             })?
             .ok_or(StatusCode::NOT_FOUND)?;
 
+        // Without a subscription the dashboard is read-only, except for the
+        // two requests that lead to one.
+        let path = parts.uri.path();
+        let is_billing = path.ends_with("/billing/checkout") || path.ends_with("/billing/portal");
+        if parts.method != Method::GET && !is_billing {
+            let entitlement = state.org_entitlement(org_id).await.map_err(|e| {
+                tracing::error!("Entitlement check failed: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+            if !entitlement.write {
+                return Err(StatusCode::PAYMENT_REQUIRED);
+            }
+        }
+
         Ok(OrgContext {
             org_id: org_id.clone(),
             user,

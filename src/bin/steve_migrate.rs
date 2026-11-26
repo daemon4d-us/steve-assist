@@ -305,7 +305,10 @@ async fn run(args: Args) -> Result<bool, BoxError> {
                     timezone: "America/Los_Angeles".to_string(),
                     created_by: "steve-migrate".to_string(),
                     created_at: Utc::now(),
-                    billing: db::OrgBilling { exempt: true },
+                    billing: db::OrgBilling {
+                        exempt: true,
+                        ..Default::default()
+                    },
                 },
             )
             .await?;

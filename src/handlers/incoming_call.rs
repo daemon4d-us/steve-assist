@@ -51,6 +51,22 @@ pub async fn incoming_call(
         );
     };
 
+    // No subscription, no service. If the check itself fails the call is
+    // answered: a Firestore hiccup must not turn paying callers away.
+    match state.org_entitlement(&org_id).await {
+        Ok(entitlement) if !entitlement.inbound => {
+            tracing::warn!(
+                "Organization {org_id} has no active subscription; rejecting {call_sid}"
+            );
+            return (
+                [(header::CONTENT_TYPE, "text/xml")],
+                NOT_IN_SERVICE.to_string(),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::error!("Entitlement check for {org_id} failed: {e}"),
+    }
+
     let token = state.signer.sign(&Claims::Stream {
         call_sid,
         org_id,
