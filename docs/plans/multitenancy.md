@@ -123,13 +123,12 @@ turning it on without one silently collects nothing.
 
 ## Phases
 
-Status (2026-11-25): phases 1, 2 and the phase 7 migration tool
-(`steve-migrate`) are implemented on the `multitenancy` branch, with a minimal dashboard shell (org creation, switcher, invite
-acceptance) pulled forward from phase 5 so the dashboard keeps working. The
-branch must not be deployed before `steve-migrate --apply` has run against
-production, because the server no longer reads the old top-level collections.
-Deploy order: run the migration, set `DEFAULT_ORG_ID`, deploy, then run the
-migration once more to pick up calls that arrived in between.
+Status (2026-11-25): phases 1, 2 and 7 are deployed. Production data was
+migrated into the `creative-captains` organization (billing exempt), the
+Twilio number routes to it, and an inbound call with retained memories was
+verified. A minimal dashboard shell (org creation, switcher, invite
+acceptance) was pulled forward from phase 5. The old top-level collections
+are still in Firestore, unread; delete them once nothing is missed.
 
 1. **Close the trust gaps.** Validate `X-Twilio-Signature` on `/incoming-call`,
    `/outbound-call` and `/outbound-call-status`. The TwiML carries a
