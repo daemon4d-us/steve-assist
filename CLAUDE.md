@@ -20,7 +20,7 @@ cargo fmt -- --check # Check formatting without modifying
 
 Requires a `.env` file with: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER`, `GOOGLE_APPLICATION_CREDENTIALS` (path to service account JSON), `GCP_PROJECT_ID`, `LLM_PROVIDER` (`claude` or `nemotron`) with the matching `ANTHROPIC_API_KEY` or `NEBIUS_API_KEY`, `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`, `SERVER_PORT` (default 8080), `MEMORY_DEPTH` (default 5). Multi-tenancy settings: `ALLOWED_EMAILS` (platform admins, who may create organizations), `OPEN_SIGNUP` (anyone may create one), `DEFAULT_ORG_ID` (answers numbers that have no `phone_numbers` entry), `APP_SECRET` (token signing key; derived from `TWILIO_AUTH_TOKEN` when unset). Billing settings, all optional: `STRIPE_API_KEY` (restricted key; unset means billing is off and nothing is limited), `STRIPE_PRICE_ID`, `STRIPE_WEBHOOK_SECRET`.
 
-Deploy to the Nebius VM with `deploy/nebius/redeploy.sh` (pushes main, pulls on the VM, rebuilds only the services whose sources changed, reloads Caddy if its config changed, then health-checks both hosts; `--status` only reports, `--all` rebuilds everything, `--no-push` skips the push).
+Production runs in a Nebius Kubernetes cluster that is defined in a separate repository; read `docs/deployment.md` before any deployment work. Deploy from that repository with `infra/k8s/steve.sh build` and then `infra/k8s/steve.sh deploy` (`status` health-checks both hosts). `deploy/nebius/redeploy.sh` targets the old VM, which is stopped; do not use it.
 
 For local dev, use `ngrok http 8080` and set the Twilio webhook to `https://<ngrok-id>.ngrok.io/incoming-call`.
 
