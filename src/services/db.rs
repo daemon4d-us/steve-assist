@@ -1146,6 +1146,27 @@ pub async fn get_usage(odb: &OrgDb, period: &str) -> DbResult<Usage> {
     Ok(usage.unwrap_or_default())
 }
 
+/// Every period the organization has usage recorded in, by period name.
+pub async fn list_usage(odb: &OrgDb) -> DbResult<Vec<(String, Usage)>> {
+    use futures_util::StreamExt;
+    let mut stream = odb
+        .db
+        .fluent()
+        .list()
+        .from(USAGE_COLLECTION)
+        .parent(&odb.parent)
+        .page_size(200)
+        .stream_all()
+        .await?;
+    let mut periods = Vec::new();
+    while let Some(doc) = stream.next().await {
+        if let Ok(usage) = FirestoreDb::deserialize_doc_to::<Usage>(&doc) {
+            periods.push((doc_id(&doc), usage));
+        }
+    }
+    Ok(periods)
+}
+
 /// Add one call of `seconds` to a period. The increments are applied by
 /// Firestore, so calls that end at the same moment are all counted.
 pub async fn add_usage(odb: &OrgDb, period: &str, seconds: i64) -> DbResult<()> {

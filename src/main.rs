@@ -97,6 +97,7 @@ async fn main() {
         .route("/calendar/reauth", post(handlers::api::calendar_reauth_url))
         .route("/bot-groups", get(handlers::api::list_bot_groups))
         .route("/billing", get(handlers::billing::get_billing))
+        .route("/billing/usage", get(handlers::billing::get_usage))
         .route(
             "/billing/checkout",
             post(handlers::billing::create_checkout),

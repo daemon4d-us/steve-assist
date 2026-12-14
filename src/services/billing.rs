@@ -86,6 +86,34 @@ pub fn usage_period(billing: &OrgBilling, now: DateTime<Utc>) -> String {
     }
 }
 
+/// The span of a metering period, read back from the name `usage_period`
+/// gave it. A Stripe period is named by its end alone, so its start is not
+/// known; a calendar month has both.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeriodSpan {
+    pub starts_at: Option<DateTime<Utc>>,
+    pub ends_at: DateTime<Utc>,
+}
+
+pub fn usage_period_span(period: &str) -> Option<PeriodSpan> {
+    use chrono::{Months, NaiveDate, TimeZone};
+    if let Some(timestamp) = period.strip_prefix("until-") {
+        let ends_at = Utc.timestamp_opt(timestamp.parse().ok()?, 0).single()?;
+        return Some(PeriodSpan {
+            starts_at: None,
+            ends_at,
+        });
+    }
+    let month = period.strip_prefix("month-")?;
+    let first = NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").ok()?;
+    let next = first.checked_add_months(Months::new(1))?;
+    let midnight = |date: NaiveDate| date.and_hms_opt(0, 0, 0).map(|t| t.and_utc());
+    Some(PeriodSpan {
+        starts_at: Some(midnight(first)?),
+        ends_at: midnight(next)?,
+    })
+}
+
 /// An entitlement together with the call time used against its minute cap.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Allowance {
@@ -415,6 +443,38 @@ mod tests {
         assert_eq!(usage_period(&subscribed, now), "until-1796277193");
         assert!(db::is_valid_id(&usage_period(&subscribed, now)));
         assert!(db::is_valid_id(&usage_period(&billing(None), now)));
+    }
+
+    #[test]
+    fn a_period_name_gives_back_its_span() {
+        use chrono::TimeZone;
+        let now = Utc.with_ymd_and_hms(2026, 12, 14, 12, 0, 0).unwrap();
+        let month = usage_period_span(&usage_period(&billing(None), now)).unwrap();
+        assert_eq!(
+            month.starts_at,
+            Some(Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap())
+        );
+        assert_eq!(
+            month.ends_at,
+            Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap()
+        );
+
+        let end = Utc.timestamp_opt(1796277193, 0).unwrap();
+        let subscribed = OrgBilling {
+            current_period_end: Some(end),
+            ..billing(Some("active"))
+        };
+        assert_eq!(
+            usage_period_span(&usage_period(&subscribed, now)),
+            Some(PeriodSpan {
+                starts_at: None,
+                ends_at: end
+            })
+        );
+
+        for bad in ["", "until-", "until-soon", "month-2026-13", "live-test"] {
+            assert_eq!(usage_period_span(bad), None, "{bad}");
+        }
     }
 
     #[test]

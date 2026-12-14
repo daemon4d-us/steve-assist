@@ -99,6 +99,62 @@ pub async fn get_billing(
     }))
 }
 
+/// Call time in one metering period.
+#[derive(Serialize)]
+pub struct UsagePeriod {
+    pub period: String,
+    /// Known for calendar months only; a Stripe period is named by its end.
+    pub starts_at: Option<DateTime<Utc>>,
+    pub ends_at: DateTime<Utc>,
+    pub seconds: i64,
+    /// Whole minutes, counted the way the cap is.
+    pub minutes: i64,
+    pub calls: i64,
+    /// The period calls are being recorded in now.
+    pub current: bool,
+}
+
+#[derive(Serialize)]
+pub struct UsageResponse {
+    /// Newest first; the current period is always present, even when empty.
+    pub periods: Vec<UsagePeriod>,
+}
+
+/// Periods shown in the dashboard's usage history.
+const USAGE_HISTORY_PERIODS: usize = 24;
+
+pub async fn get_usage(ctx: OrgContext) -> Result<Json<UsageResponse>, StatusCode> {
+    let org = db::get_org(ctx.db.global(), &ctx.org_id)
+        .await
+        .map_err(internal("Failed to load organization"))?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let current = billing::usage_period(&org.billing, Utc::now());
+    let mut recorded = db::list_usage(&ctx.db)
+        .await
+        .map_err(internal("Failed to load usage"))?;
+    if !recorded.iter().any(|(period, _)| *period == current) {
+        recorded.push((current.clone(), db::Usage::default()));
+    }
+    let mut periods: Vec<UsagePeriod> = recorded
+        .into_iter()
+        .filter_map(|(period, usage)| {
+            let span = billing::usage_period_span(&period)?;
+            Some(UsagePeriod {
+                current: period == current,
+                period,
+                starts_at: span.starts_at,
+                ends_at: span.ends_at,
+                seconds: usage.seconds,
+                minutes: usage.seconds.max(0) / 60,
+                calls: usage.calls,
+            })
+        })
+        .collect();
+    periods.sort_by(|a, b| b.current.cmp(&a.current).then(b.ends_at.cmp(&a.ends_at)));
+    periods.truncate(USAGE_HISTORY_PERIODS);
+    Ok(Json(UsageResponse { periods }))
+}
+
 #[derive(Serialize)]
 pub struct RedirectResponse {
     pub url: String,

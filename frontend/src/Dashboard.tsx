@@ -8,12 +8,15 @@ import { AssignmentEditor } from "./components/AssignmentEditor";
 import { BotGroupsList } from "./components/BotGroupsList";
 import { CalendarStatusBanner } from "./components/CalendarStatusBanner";
 import { BillingBanner } from "./components/BillingBanner";
+import { BillingUsage } from "./components/BillingUsage";
 import { useSessions } from "./hooks/useSessions";
 import { useProfiles } from "./hooks/useProfiles";
 import { useVoices } from "./hooks/useVoices";
 import { useAssignments } from "./hooks/useAssignments";
 import { useBotGroups } from "./hooks/useBotGroups";
 import { useCalendarStatus } from "./hooks/useCalendarStatus";
+import { useBilling } from "./hooks/useBilling";
+import { useUsage } from "./hooks/useUsage";
 
 declare global {
   interface Window {
@@ -32,8 +35,8 @@ declare global {
   }
 }
 
-type Tab = "sessions" | "profiles" | "assignments" | "bots";
-const VALID_TABS: Tab[] = ["sessions", "profiles", "assignments", "bots"];
+type Tab = "sessions" | "profiles" | "assignments" | "bots" | "billing";
+const VALID_TABS: Tab[] = ["sessions", "profiles", "assignments", "bots", "billing"];
 
 function getTabFromHash(): Tab {
   const hash = window.location.hash.replace("#", "");
@@ -90,6 +93,10 @@ export function Dashboard({
     reauth: reauthCalendar,
   } = useCalendarStatus(token);
 
+  const billingState = useBilling(token);
+  const { periods: usagePeriods, loading: usageLoading, error: usageError } = useUsage(token);
+  const isOwner = orgs.find((o) => o.id === orgId)?.role === "owner";
+
   const refreshingRef = useRef(false);
 
   useEffect(() => {
@@ -129,6 +136,7 @@ export function Dashboard({
     { key: "profiles", label: "Agent Profiles" },
     { key: "assignments", label: "Assignments" },
     { key: "bots", label: "Bot Calls" },
+    { key: "billing", label: "Billing & Usage" },
   ];
 
   return (
@@ -184,10 +192,8 @@ export function Dashboard({
           </nav>
         </div>
       </header>
-      <BillingBanner
-        token={token}
-        isOwner={orgs.find((o) => o.id === orgId)?.role === "owner"}
-      />
+      {/* The Billing & Usage tab says all of this itself. */}
+      {tab !== "billing" && <BillingBanner state={billingState} isOwner={isOwner} />}
       <CalendarStatusBanner
         status={calendarStatus}
         loading={calendarLoading}
@@ -240,6 +246,16 @@ export function Dashboard({
             groups={botGroups}
             loading={botsLoading}
             error={botsError}
+          />
+        )}
+
+        {tab === "billing" && (
+          <BillingUsage
+            state={billingState}
+            isOwner={isOwner}
+            periods={usagePeriods}
+            usageLoading={usageLoading}
+            usageError={usageError}
           />
         )}
       </main>
