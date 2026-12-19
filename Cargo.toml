@@ -17,6 +17,10 @@ name = "steve-e2e"
 path = "src/bin/steve_e2e/main.rs"
 
 [[bin]]
+name = "steve-eval-token"
+path = "src/bin/steve_eval_token.rs"
+
+[[bin]]
 name = "steve-migrate"
 path = "src/bin/steve_migrate.rs"
 

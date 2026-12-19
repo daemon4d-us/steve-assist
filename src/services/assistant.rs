@@ -123,6 +123,22 @@ pub fn build_system_prompt(
     prompt
 }
 
+/// The system prompt for an evaluation call (`eval_mode`): the business's
+/// instructions take the place of the profile's prompts, the scenario's clock
+/// takes the place of the real one, and Steve's own production rules (the
+/// `end_call` tool, spoken-only replies) apply exactly as on a real call.
+pub fn build_eval_prompt(instructions: &str, current_date_time: &str) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(instructions.trim());
+    prompt.push_str(&format!(
+        "\n\nThe current date and time is {current_date_time}. Use this for anything involving dates, days of the week, or scheduling.\n"
+    ));
+    prompt.push_str(END_CALL_PROMPT);
+    prompt.push_str(SPOKEN_ONLY_PROMPT);
+    prompt.push('\n');
+    prompt
+}
+
 /// Build a system prompt for outbound calls with an assignment objective.
 /// Uses the profile's `outbound_prompt` field with placeholders: {name}, {phone}, {objective},
 /// {agent_name}.

@@ -24,6 +24,13 @@ pub enum TwilioInbound {
         #[serde(rename = "streamSid")]
         stream_sid: String,
     },
+    /// Evaluation mode only: the harness's answer to a `tool_call` event.
+    #[serde(rename = "tool_result")]
+    ToolResult {
+        id: String,
+        #[serde(default)]
+        result: serde_json::Value,
+    },
     #[serde(other)]
     Unknown,
 }

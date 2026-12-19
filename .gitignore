@@ -31,3 +31,7 @@ frontend/.env
 
 # steve-e2e output
 e2e-report/
+
+# EVA-Bench harness (eval/eva-bench)
+eval/eva-bench/eva/
+eval/eva-bench/eva.env

@@ -5,6 +5,7 @@ pub mod call_control;
 pub mod db;
 pub mod deepgram;
 pub mod elevenlabs;
+pub mod eval_mode;
 pub mod google_calendar;
 pub mod google_stt;
 pub mod llm;

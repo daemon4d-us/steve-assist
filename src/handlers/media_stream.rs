@@ -4,9 +4,11 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::services::db::{AgentProfile, OrgDb};
+use crate::services::eval_mode::{self, EvalBridge, WsSink};
 use crate::services::tokens::Claims;
 use crate::services::{
     assistant, billing, calendar_tools, call_control, db, elevenlabs, llm, speech,
@@ -49,6 +51,9 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
     let call_profile: Arc<Mutex<Arc<AgentProfile>>> =
         Arc::new(Mutex::new(Arc::new(state.template_profile(""))));
     let is_outbound_call: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+    // Set when a benchmark harness runs this call in evaluation mode
+    // (services/eval_mode.rs); never set for a Twilio call.
+    let eval: Arc<OnceLock<Arc<EvalBridge>>> = Arc::new(OnceLock::new());
 
     // Create audio channel upfront
     let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(100);
@@ -75,6 +80,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
         let is_outbound_call = is_outbound_call.clone();
         let org = org.clone();
         let call_started = call_started.clone();
+        let eval = eval.clone();
         let state = state.clone();
         async move {
             while let Some(Ok(msg)) = twilio_stream.next().await {
@@ -120,8 +126,90 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                             start.call_sid,
                             odb.org_id()
                         );
-                        *stream_sid.lock().await = Some(sid);
+                        *stream_sid.lock().await = Some(sid.clone());
                         *call_sid.lock().await = Some(start.call_sid.clone());
+
+                        // Evaluation mode: a benchmark harness runs a scenario it
+                        // controls. Only API-token streams may ask for it.
+                        let eval_session = match eval_mode::from_params(&start.custom_parameters) {
+                            Ok(session) => session,
+                            Err(reason) => {
+                                tracing::warn!(
+                                    "Rejected evaluation stream for call {}: {reason}",
+                                    start.call_sid
+                                );
+                                let _ = twilio_sink.lock().await.send(Message::Close(None)).await;
+                                break;
+                            }
+                        };
+                        if let Some(session) = eval_session {
+                            let profile_id = token_profile_id
+                                .as_deref()
+                                .unwrap_or(db::DEFAULT_PROFILE_ID);
+                            let mut profile = load_call_profile(&state, &odb, profile_id).await;
+                            if let Some(model) = session.model.clone().filter(|m| !m.is_empty()) {
+                                let mut p = (*profile).clone();
+                                p.model = model;
+                                profile = Arc::new(p);
+                            }
+                            *call_profile.lock().await = profile.clone();
+                            *caller_phone.lock().await = Some(
+                                start
+                                    .custom_parameters
+                                    .get("callerPhone")
+                                    .cloned()
+                                    .unwrap_or_else(|| "eval".to_string()),
+                            );
+                            let prompt = assistant::build_eval_prompt(
+                                &session.system_prompt,
+                                &session.current_date_time,
+                            );
+                            *system_prompt.lock().await = prompt.clone();
+                            tracing::info!(
+                                "Evaluation call {}: {} scenario tools, model {}",
+                                start.call_sid,
+                                session.tools.len(),
+                                profile.model
+                            );
+                            let fixed_greeting =
+                                session.greeting.clone().filter(|g| !g.trim().is_empty());
+                            let bridge = Arc::new(EvalBridge::new(session));
+                            let _ = eval.set(bridge);
+
+                            let greeting = match fixed_greeting {
+                                Some(g) => Some(g),
+                                None => assistant::respond(
+                                    state.llm.as_ref(),
+                                    &prompt,
+                                    &[llm::Message::user_text(
+                                        "[The phone is ringing and the caller just picked up. Greet them.]",
+                                    )],
+                                    &profile,
+                                )
+                                .await
+                                .map_err(|e| tracing::error!("Eval greeting error: {e}"))
+                                .ok(),
+                            };
+                            if let Some(greeting) = greeting {
+                                conversation
+                                    .lock()
+                                    .await
+                                    .push(llm::Message::assistant_text(greeting.clone()));
+                                EvalBridge::emit(
+                                    &twilio_sink,
+                                    &sid,
+                                    "assistant_text",
+                                    json!({ "text": greeting }),
+                                )
+                                .await;
+                                if let Err(e) =
+                                    speak(&state, &profile, &twilio_sink, &sid, &greeting).await
+                                {
+                                    tracing::error!("Eval greeting TTS error: {e}");
+                                }
+                            }
+                            continue;
+                        }
 
                         // Outbound call: a scheduler assignment (assignmentId) or a call the
                         // Bluetooth bridge placed / attached to with an objective.
@@ -466,6 +554,10 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                         tracing::info!("Twilio stream stopped");
                         break;
                     }
+                    twilio_msg::TwilioInbound::ToolResult { id, result } => match eval.get() {
+                        Some(bridge) => bridge.resolve(&id, result).await,
+                        None => tracing::warn!("Ignoring tool_result outside evaluation mode"),
+                    },
                     twilio_msg::TwilioInbound::Unknown => {}
                 }
             }
@@ -484,6 +576,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
         let name_lookup_inflight = name_lookup_inflight.clone();
         let call_profile = call_profile.clone();
         let org = org.clone();
+        let eval = eval.clone();
         let state = state.clone();
         async move {
             let mut turn_index: u32 = 0;
@@ -498,6 +591,18 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                 let current_prompt = system_prompt.lock().await.clone();
                 let csid = call_sid.lock().await.clone().unwrap_or_default();
                 let profile = call_profile.lock().await.clone();
+                let eval_bridge = eval.get().cloned();
+                let eval_sid = stream_sid.lock().await.clone().unwrap_or_default();
+
+                if eval_bridge.is_some() {
+                    EvalBridge::emit(
+                        &twilio_sink,
+                        &eval_sid,
+                        "transcript",
+                        json!({ "text": transcript }),
+                    )
+                    .await;
+                }
 
                 // Add user message to conversation
                 {
@@ -506,7 +611,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                 }
 
                 // Save user message (fire-and-forget)
-                {
+                if eval_bridge.is_none() {
                     let db = odb.clone();
                     let csid = csid.clone();
                     let t = transcript.clone();
@@ -520,7 +625,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                 // For an unknown caller, try to extract a name from each turn until
                 // one is found. Callers often open with "hello" and give their name
                 // a turn or two later, so this can't be limited to the first exchange.
-                let unknown_caller = caller_name.lock().await.is_none();
+                let unknown_caller = eval_bridge.is_none() && caller_name.lock().await.is_none();
                 if unknown_caller {
                     let mut inflight = name_lookup_inflight.lock().await;
                     if !*inflight {
@@ -573,9 +678,17 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                 }
 
                 // Tool-use loop: ask the LLM, execute any tool calls, loop until only text
-                let mut tools = calendar_tools::available_tools(&state, &odb).await;
+                let mut tools = match &eval_bridge {
+                    Some(bridge) => bridge.session.llm_tools(),
+                    None => calendar_tools::available_tools(&state, &odb).await,
+                };
                 tools.push(call_control::end_call_tool());
                 let phone_for_tools = caller_phone.lock().await.clone().unwrap_or_default();
+                let eval_ctx = eval_bridge.as_deref().map(|bridge| EvalCtx {
+                    bridge,
+                    sink: &twilio_sink,
+                    stream_sid: &eval_sid,
+                });
 
                 let turn = match run_tool_loop(
                     &state,
@@ -586,6 +699,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                     &tools,
                     &csid,
                     &phone_for_tools,
+                    eval_ctx,
                 )
                 .await
                 {
@@ -636,8 +750,27 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                 // hash marks, and list bullets literally.
                 let spoken_text = strip_markdown(&spoken_text);
 
+                if eval_bridge.is_some() {
+                    EvalBridge::emit(
+                        &twilio_sink,
+                        &eval_sid,
+                        "assistant_text",
+                        json!({
+                            "text": spoken_text,
+                            "model": profile.model,
+                            "usage": {
+                                "inputTokens": turn.input_tokens,
+                                "outputTokens": turn.output_tokens,
+                                "toolRounds": turn.tool_rounds,
+                                "llmMs": llm_ms as u64,
+                            },
+                        }),
+                    )
+                    .await;
+                }
+
                 // Save assistant message (fire-and-forget)
-                {
+                if eval_bridge.is_none() {
                     let db = odb.clone();
                     let csid = csid.clone();
                     let r = ai_response.clone();
@@ -777,6 +910,12 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                 });
             }
         }
+    }
+
+    // Evaluation calls leave no trace: no metering, no summary, no memories.
+    if eval.get().is_some() {
+        tracing::info!("Evaluation call ended");
+        return;
     }
 
     // Meter the call, whether or not there is anything to summarize.
@@ -1158,6 +1297,41 @@ struct TurnOutput {
     tool_rounds: u32,
 }
 
+/// Where an evaluation call's tool calls go: back to the harness over the
+/// call's own WebSocket.
+#[derive(Clone, Copy)]
+struct EvalCtx<'a> {
+    bridge: &'a EvalBridge,
+    sink: &'a WsSink,
+    stream_sid: &'a str,
+}
+
+/// Speak `text` on the stream: ElevenLabs TTS, then the μ-law chunks.
+/// Returns the number of audio bytes sent.
+async fn speak(
+    state: &AppState,
+    profile: &AgentProfile,
+    sink: &WsSink,
+    stream_sid: &str,
+    text: &str,
+) -> Result<usize, String> {
+    let voice = active_voice(profile, &state.elevenlabs_voice_id);
+    let tts_audio =
+        elevenlabs::text_to_speech(&state.elevenlabs_api_key, &voice, &strip_markdown(text))
+            .await
+            .map_err(|e| e.to_string())?;
+    let mut sink = sink.lock().await;
+    for chunk in audio::chunk_audio(&tts_audio) {
+        let media =
+            twilio_msg::OutboundMedia::new(stream_sid.to_string(), audio::encode_payload(chunk));
+        let json = serde_json::to_string(&media).map_err(|e| e.to_string())?;
+        sink.send(Message::Text(json.into()))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(tts_audio.len())
+}
+
 /// Run one assistant turn with tool-use support. Appends the final assistant
 /// text to the shared conversation and returns it. Handles up to 4 tool-execution rounds.
 #[allow(clippy::too_many_arguments)]
@@ -1170,6 +1344,7 @@ async fn run_tool_loop(
     tools: &[llm::Tool],
     call_sid: &str,
     caller_phone: &str,
+    eval: Option<EvalCtx<'_>>,
 ) -> Result<TurnOutput, Box<dyn std::error::Error + Send + Sync>> {
     const MAX_ROUNDS: usize = 4;
     let mut input_tokens = 0u32;
@@ -1254,6 +1429,8 @@ async fn run_tool_loop(
                 );
                 hang_up = true;
                 call_control::end_call_result()
+            } else if let Some(ev) = &eval {
+                ev.bridge.call_tool(ev.sink, ev.stream_sid, call).await
             } else {
                 calendar_tools::dispatch(&ctx, &call.name, &call.input).await
             };

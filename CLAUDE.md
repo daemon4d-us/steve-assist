@@ -72,6 +72,10 @@ Stripe subscriptions, one per organization: 100 USD/month after a 7-day trial wi
 6. Each message pair saved to Firestore (fire-and-forget)
 7. On call end: generate summary + extract memories via the LLM, save to Firestore
 
+## Evaluation Mode (benchmarks)
+
+`services/eval_mode.rs`: a stream authorized by an organization API token (never a Twilio `streamToken`) may carry an `eval` custom parameter (JSON: `systemPrompt`, `currentDateTime`, `tools`, optional `greeting` and `model`). Steve then builds its prompt with `assistant::build_eval_prompt`, offers the scenario's tools plus `end_call`, sends each tool call to the client as a `tool_call` event and waits for its `tool_result`, reports `transcript` and `assistant_text` events, and writes nothing to Firestore (no metering, summary or memories). The EVA-Bench harness in `eval/eva-bench/` uses it; `steve-eval-token` issues its API token.
+
 ## Firestore Data Model
 
 Platform collections:
