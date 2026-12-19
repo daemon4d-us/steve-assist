@@ -24,6 +24,17 @@ pub enum TwilioInbound {
         #[serde(rename = "streamSid")]
         stream_sid: String,
     },
+    /// Echo of a `mark` Steve sent: playback reached it (or it was cleared).
+    Mark {
+        mark: MarkPayload,
+    },
+    /// Evaluation mode only: the harness's answer to a `tool_call` event.
+    #[serde(rename = "tool_result")]
+    ToolResult {
+        id: String,
+        #[serde(default)]
+        result: serde_json::Value,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -78,6 +89,31 @@ impl ClearMessage {
         Self {
             event: "clear",
             stream_sid,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MarkPayload {
+    pub name: String,
+}
+
+/// A named point in the outbound audio; Twilio echoes it when playback
+/// reaches it.
+#[derive(Debug, Serialize)]
+pub struct MarkMessage {
+    pub event: &'static str,
+    #[serde(rename = "streamSid")]
+    pub stream_sid: String,
+    pub mark: MarkPayload,
+}
+
+impl MarkMessage {
+    pub fn new(stream_sid: String, name: String) -> Self {
+        Self {
+            event: "mark",
+            stream_sid,
+            mark: MarkPayload { name },
         }
     }
 }

@@ -16,8 +16,10 @@ pub async fn text_to_speech(
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let client = Client::new();
 
-    let url =
-        format!("https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=ulaw_8000");
+    // ELEVENLABS_BASE_URL points tests at a local stand-in.
+    let base = std::env::var("ELEVENLABS_BASE_URL")
+        .unwrap_or_else(|_| "https://api.elevenlabs.io".to_string());
+    let url = format!("{base}/v1/text-to-speech/{voice_id}?output_format=ulaw_8000");
 
     let body = TtsRequest {
         text,

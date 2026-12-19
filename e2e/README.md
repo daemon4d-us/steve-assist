@@ -24,6 +24,11 @@ The process exits non-zero if any assertion fails, so it works as a CI gate.
 To compare providers, run the server once per provider (set `LLM_PROVIDER`) and
 keep each run's `report.md`; the provider is labeled in every row.
 
+The direct-WebSocket caller behaves like a phone: it keeps the line alive with
+silence until Steve answers, waits for each reply to finish playing (at
+8000 bytes per second) and echoes Steve's `mark`, so Steve's barge-in logic
+does not take the next scripted line for an interruption.
+
 ## What it measures
 
 - **Non-functional:** greeting latency, and per-turn time-to-first-audio

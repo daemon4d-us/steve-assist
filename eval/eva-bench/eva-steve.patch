@@ -1,0 +1,62 @@
+diff --git a/src/eva/models/config.py b/src/eva/models/config.py
+index c4b6bbe..3f8595e 100644
+--- a/src/eva/models/config.py
++++ b/src/eva/models/config.py
+@@ -273,6 +273,11 @@ class ModelConfig(BaseModel):
+                         "s2s": get_model_alias_from_params(self.s2s_params) or self.s2s,
+                         **_fetch_elevenlabs_agent_models(self.s2s_params),
+                     }
++                if self.s2s == "steve":
++                    # Steve's model may be a provider path ("nvidia/..."); keep run ids path-safe
++                    p = self.s2s_params or {}
++                    name = p.get("alias") or p.get("model") or "profile"
++                    return {"s2s": "steve-" + str(name).replace("/", "_")}
+                 if self.s2s == "cartesia":
+                     # The model is the agent's LLM; name the framework too
+                     return {"s2s": f"cartesia-{get_model_alias_from_params(self.s2s_params)}"}
+@@ -385,7 +390,7 @@ def get_pipeline_type(model_data: dict) -> PipelineType:
+     """
+     if s2s_value := model_data.get("s2s"):
+         # These frameworks use s2s_params but report the text they speak, as cascade pipelines do
+-        if s2s_value in ("elevenlabs", "cartesia"):
++        if s2s_value in ("elevenlabs", "cartesia", "steve"):
+             return PipelineType.CASCADE
+         # Ultravox uses s2s_params for plumbing but is an audio-LLM (audio in, text out, separate TTS)
+         if s2s_value == "ultravox":
+@@ -621,6 +626,7 @@ class RunConfig(BaseSettings):
+         "cartesia",
+         "phonic",
+         "openai_live",
++        "steve",
+     ] = Field(
+         "pipecat",
+         description=(
+@@ -634,6 +640,7 @@ class RunConfig(BaseSettings):
+             "'cartesia': Cartesia Managed Agents over a WebSocket connection."
+             "'phonic': Phonic speech-to-speech API via the phonic SDK."
+             "'openai_live': OpenAI GPT-Live API (gpt-live-1) with Responses delegation."
++            "'steve': Steve Assist phone agent (Rust, Twilio Media Streams) in its evaluation mode."
+         ),
+     )
+ 
+diff --git a/src/eva/orchestrator/worker.py b/src/eva/orchestrator/worker.py
+index af282ab..154a7ad 100644
+--- a/src/eva/orchestrator/worker.py
++++ b/src/eva/orchestrator/worker.py
+@@ -73,11 +73,15 @@ def _get_server_class(framework: str, s2s_provider: str | None = None) -> type[A
+         from eva.assistant.openai_live_server import OpenAILiveAssistantServer
+ 
+         return OpenAILiveAssistantServer
++    elif framework == "steve":
++        from eva.assistant.steve_server import SteveAssistantServer
++
++        return SteveAssistantServer
+     else:
+         raise ValueError(
+             f"Unknown framework: {framework!r}. "
+             "Supported: pipecat, openai_realtime, gemini_live, elevenlabs, grok_voice, smallest_hydra, cartesia, phonic, "
+-            "openai_live"
++            "openai_live, steve"
+         )
+ 
+ 

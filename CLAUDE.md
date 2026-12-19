@@ -31,7 +31,7 @@ Caller → Twilio (PSTN) → Axum Server (Rust/Tokio)
                               ├── POST /incoming-call → routes the dialed number to an organization,
                               │                         TwiML <Connect><Stream> + caller phone + signed stream token
                               └── WS /media-stream → verifies the token, then bidirectional audio
-                                    ├── GCP Speech-to-Text (streaming gRPC, μ-law 8kHz)
+                                    ├── Deepgram Flux STT (turn events, μ-law 8kHz); Nova or GCP STT as fallbacks
                                     ├── Firestore (caller lookup, session/message persistence, memories)
                                     ├── LLM provider (Claude API or Nemotron via Nebius Token Factory)
                                     └── ElevenLabs TTS (text → μ-law 8kHz audio)
@@ -65,12 +65,24 @@ Stripe subscriptions, one per organization: 100 USD/month after a 7-day trial wi
 ## Conversation Loop (media_stream handler)
 
 1. On `Start` event: verify the stream or API token to learn the organization, extract caller phone from TwiML custom parameters, look up caller in Firestore, load memories, build dynamic system prompt
-2. Receive Twilio `media` events → decode base64 μ-law → forward to GCP Speech-to-Text
-3. On final transcript → send to the LLM provider with dynamic prompt + full history
+2. Receive Twilio `media` events → decode base64 μ-law → forward to the recognizer (`speech::start_session`), which reports `SpeechEvent`s: `TurnStarted`, `Partial`, `TurnEnded`
+3. The turn manager (`run_turn_manager`) applies the turn-taking rules (below) and, for each finished caller turn, spawns one turn task (`run_turn`): LLM tool loop → ElevenLabs TTS → `clear`, the μ-law chunks and a `mark` to Twilio
 4. For unknown callers: extract name from first transcript via the LLM, save to Firestore
-5. LLM response → ElevenLabs TTS → μ-law 8kHz → chunked back to Twilio
-6. Each message pair saved to Firestore (fire-and-forget)
-7. On call end: generate summary + extract memories via the LLM, save to Firestore
+5. Each message pair saved to Firestore (fire-and-forget)
+6. On call end: generate summary + extract memories via the LLM, save to Firestore
+
+## Turn-Taking
+
+Rules in `services/turn_taking.rs` (`decide`, a pure function with unit tests); the async side is `run_turn_manager`, `run_turn` and `CallCtx::interrupt` in `media_stream.rs`, covered end to end by the `turn_taking_e2e` test (fake LLM, fake ElevenLabs, offline Firestore client).
+
+- **End of turn: Deepgram Flux** (`services/deepgram_flux.rs`, the default with `DEEPGRAM_API_KEY`) decides a turn is over from what was said as well as silence, so a caller who pauses mid-sentence is not answered half-way. `FLUX_EOT_THRESHOLD` / `FLUX_EOT_TIMEOUT_MS` tune it. `DEEPGRAM_MODEL=nova-3` or no Deepgram key (Google STT) fall back to final transcripts, each treated as a finished turn, with no barge-in signal before it.
+- **Barge-in:** a caller turn that starts while Steve's audio is playing interrupts it: `clear` flushes Twilio's buffer and the last assistant message in the history is rewritten to what was heard plus `... [interrupted by the caller]`. What was heard is estimated from playback time (8000 μ-law bytes per second since the burst was sent); the `mark` Twilio echoes at the end of playback marks a reply as fully played.
+- **Backchannels** ("uh-huh", "okay", "got it", `is_backchannel`) said over Steve neither interrupt nor get an answer, unless the turn grows into a real sentence. Said after Steve has finished, they are ordinary answers.
+- **One reply at a time:** a reply is added to the history only when it starts playing. A turn has three phases (`TURN_THINKING`, `TURN_SPEAKING`, `TURN_CANCELLED`); if the caller finishes another turn while one is still thinking, it is cancelled and the caller's two turns are joined into one user message (`push_user_text`) and answered once. Cancellation is checked only before model calls and before tools run, so a tool is never cut off and the history never holds a tool call without its result. A reply that is ready while the caller is mid-turn waits (up to 8 s) instead of talking over them.
+
+## Evaluation Mode (benchmarks)
+
+`services/eval_mode.rs`: a stream authorized by an organization API token (never a Twilio `streamToken`) may carry an `eval` custom parameter (JSON: `systemPrompt`, `currentDateTime`, `tools`, optional `greeting` and `model`). Steve then builds its prompt with `assistant::build_eval_prompt`, offers the scenario's tools plus `end_call`, sends each tool call to the client as a `tool_call` event and waits for its `tool_result`, reports `transcript` and `assistant_text` events, and writes nothing to Firestore (no metering, summary or memories). The EVA-Bench harness in `eval/eva-bench/` uses it; `steve-eval-token` issues its API token.
 
 ## Firestore Data Model
 

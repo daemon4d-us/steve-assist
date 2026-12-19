@@ -1,13 +1,19 @@
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::services::db::{AgentProfile, OrgDb};
+use crate::services::eval_mode::{self, EvalBridge, WsSink};
+use crate::services::speech::SpeechEvent;
 use crate::services::tokens::Claims;
+use crate::services::turn_taking::{self, CallerTurn, Playback};
 use crate::services::{
     assistant, billing, calendar_tools, call_control, db, elevenlabs, llm, speech,
 };
@@ -49,15 +55,20 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
     let call_profile: Arc<Mutex<Arc<AgentProfile>>> =
         Arc::new(Mutex::new(Arc::new(state.template_profile(""))));
     let is_outbound_call: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+    // Set when a benchmark harness runs this call in evaluation mode
+    // (services/eval_mode.rs); never set for a Twilio call.
+    let eval: Arc<OnceLock<Arc<EvalBridge>>> = Arc::new(OnceLock::new());
 
     // Create audio channel upfront
     let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(100);
-    let (transcript_tx, mut transcript_rx) = tokio::sync::mpsc::channel::<String>(32);
+    let (speech_tx, speech_rx) = tokio::sync::mpsc::channel::<SpeechEvent>(64);
+    // The reply currently playing at the caller's end, for barge-in.
+    let playback: Arc<Mutex<Option<Playback>>> = Arc::new(Mutex::new(None));
 
     // Spawn Speech session setup in background
     let state_for_speech = state.clone();
     tokio::spawn(async move {
-        if let Err(e) = speech::start_session(&state_for_speech, audio_rx, transcript_tx).await {
+        if let Err(e) = speech::start_session(&state_for_speech, audio_rx, speech_tx).await {
             tracing::error!("Failed to start Speech session: {e:?}");
         }
     });
@@ -75,6 +86,8 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
         let is_outbound_call = is_outbound_call.clone();
         let org = org.clone();
         let call_started = call_started.clone();
+        let eval = eval.clone();
+        let playback = playback.clone();
         let state = state.clone();
         async move {
             while let Some(Ok(msg)) = twilio_stream.next().await {
@@ -120,8 +133,90 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                             start.call_sid,
                             odb.org_id()
                         );
-                        *stream_sid.lock().await = Some(sid);
+                        *stream_sid.lock().await = Some(sid.clone());
                         *call_sid.lock().await = Some(start.call_sid.clone());
+
+                        // Evaluation mode: a benchmark harness runs a scenario it
+                        // controls. Only API-token streams may ask for it.
+                        let eval_session = match eval_mode::from_params(&start.custom_parameters) {
+                            Ok(session) => session,
+                            Err(reason) => {
+                                tracing::warn!(
+                                    "Rejected evaluation stream for call {}: {reason}",
+                                    start.call_sid
+                                );
+                                let _ = twilio_sink.lock().await.send(Message::Close(None)).await;
+                                break;
+                            }
+                        };
+                        if let Some(session) = eval_session {
+                            let profile_id = token_profile_id
+                                .as_deref()
+                                .unwrap_or(db::DEFAULT_PROFILE_ID);
+                            let mut profile = load_call_profile(&state, &odb, profile_id).await;
+                            if let Some(model) = session.model.clone().filter(|m| !m.is_empty()) {
+                                let mut p = (*profile).clone();
+                                p.model = model;
+                                profile = Arc::new(p);
+                            }
+                            *call_profile.lock().await = profile.clone();
+                            *caller_phone.lock().await = Some(
+                                start
+                                    .custom_parameters
+                                    .get("callerPhone")
+                                    .cloned()
+                                    .unwrap_or_else(|| "eval".to_string()),
+                            );
+                            let prompt = assistant::build_eval_prompt(
+                                &session.system_prompt,
+                                &session.current_date_time,
+                            );
+                            *system_prompt.lock().await = prompt.clone();
+                            tracing::info!(
+                                "Evaluation call {}: {} scenario tools, model {}",
+                                start.call_sid,
+                                session.tools.len(),
+                                profile.model
+                            );
+                            let fixed_greeting =
+                                session.greeting.clone().filter(|g| !g.trim().is_empty());
+                            let bridge = Arc::new(EvalBridge::new(session));
+                            let _ = eval.set(bridge);
+
+                            let greeting = match fixed_greeting {
+                                Some(g) => Some(g),
+                                None => assistant::respond(
+                                    state.llm.as_ref(),
+                                    &prompt,
+                                    &[llm::Message::user_text(
+                                        "[The phone is ringing and the caller just picked up. Greet them.]",
+                                    )],
+                                    &profile,
+                                )
+                                .await
+                                .map_err(|e| tracing::error!("Eval greeting error: {e}"))
+                                .ok(),
+                            };
+                            if let Some(greeting) = greeting {
+                                conversation
+                                    .lock()
+                                    .await
+                                    .push(llm::Message::assistant_text(greeting.clone()));
+                                EvalBridge::emit(
+                                    &twilio_sink,
+                                    &sid,
+                                    "assistant_text",
+                                    json!({ "text": greeting }),
+                                )
+                                .await;
+                                if let Err(e) =
+                                    speak(&state, &profile, &twilio_sink, &sid, &greeting).await
+                                {
+                                    tracing::error!("Eval greeting TTS error: {e}");
+                                }
+                            }
+                            continue;
+                        }
 
                         // Outbound call: a scheduler assignment (assignmentId) or a call the
                         // Bluetooth bridge placed / attached to with an objective.
@@ -466,296 +561,45 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                         tracing::info!("Twilio stream stopped");
                         break;
                     }
+                    // Twilio (or a harness) reached a mark: that reply has fully played.
+                    twilio_msg::TwilioInbound::Mark { mark } => {
+                        if let Some(p) = playback.lock().await.as_mut()
+                            && p.mark == mark.name
+                        {
+                            p.done = true;
+                        }
+                    }
+                    twilio_msg::TwilioInbound::ToolResult { id, result } => match eval.get() {
+                        Some(bridge) => bridge.resolve(&id, result).await,
+                        None => tracing::warn!("Ignoring tool_result outside evaluation mode"),
+                    },
                     twilio_msg::TwilioInbound::Unknown => {}
                 }
             }
         }
     };
 
-    // Task B: Speech transcripts → LLM → ElevenLabs → Twilio
+    // Task B: the turn manager. Speech events → turns (LLM → ElevenLabs →
+    // Twilio), with barge-in and backchannel handling (services/turn_taking.rs).
     let speech_task = {
-        let twilio_sink = twilio_sink.clone();
-        let stream_sid = stream_sid.clone();
-        let call_sid = call_sid.clone();
-        let caller_phone = caller_phone.clone();
-        let caller_name = caller_name.clone();
-        let system_prompt = system_prompt.clone();
-        let conversation = conversation.clone();
-        let name_lookup_inflight = name_lookup_inflight.clone();
-        let call_profile = call_profile.clone();
-        let org = org.clone();
-        let state = state.clone();
-        async move {
-            let mut turn_index: u32 = 0;
-            let mut consecutive_farewells: u32 = 0;
-            while let Some(transcript) = transcript_rx.recv().await {
-                // Speech can only be acted on once the stream is authorized.
-                let Some(odb) = org.get().cloned() else {
-                    continue;
-                };
-                let turn_started = std::time::Instant::now();
-                turn_index += 1;
-                let current_prompt = system_prompt.lock().await.clone();
-                let csid = call_sid.lock().await.clone().unwrap_or_default();
-                let profile = call_profile.lock().await.clone();
-
-                // Add user message to conversation
-                {
-                    let mut conv = conversation.lock().await;
-                    conv.push(llm::Message::user_text(transcript.clone()));
-                }
-
-                // Save user message (fire-and-forget)
-                {
-                    let db = odb.clone();
-                    let csid = csid.clone();
-                    let t = transcript.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = db::save_message(&db, &csid, "user", &t).await {
-                            tracing::error!("Failed to save user message: {e}");
-                        }
-                    });
-                }
-
-                // For an unknown caller, try to extract a name from each turn until
-                // one is found. Callers often open with "hello" and give their name
-                // a turn or two later, so this can't be limited to the first exchange.
-                let unknown_caller = caller_name.lock().await.is_none();
-                if unknown_caller {
-                    let mut inflight = name_lookup_inflight.lock().await;
-                    if !*inflight {
-                        *inflight = true;
-                        drop(inflight);
-                        let llm = state.llm.clone();
-                        let t = transcript.clone();
-                        let cn = caller_name.clone();
-                        let cp = caller_phone.clone();
-                        let sp = system_prompt.clone();
-                        let db = odb.clone();
-                        let md = state.memory_depth;
-                        let profile = profile.clone();
-                        let inflight_flag = name_lookup_inflight.clone();
-                        tokio::spawn(async move {
-                            match assistant::extract_name(llm.as_ref(), &t, &profile.agent_name)
-                                .await
-                            {
-                                Ok(Some(name)) => {
-                                    tracing::info!("Extracted caller name: {name}");
-                                    *cn.lock().await = Some(name.clone());
-
-                                    let phone = cp.lock().await.clone().unwrap_or_default();
-                                    if !phone.is_empty() {
-                                        if let Err(e) = db::upsert_caller(&db, &phone, &name).await
-                                        {
-                                            tracing::error!("Failed to save caller: {e}");
-                                        }
-
-                                        let memories = db::get_memories(&db, &phone, md)
-                                            .await
-                                            .unwrap_or_default();
-                                        let new_prompt = assistant::build_system_prompt(
-                                            &profile,
-                                            &phone,
-                                            Some(&name),
-                                            &memories,
-                                        );
-                                        *sp.lock().await = new_prompt;
-                                    }
-                                    // Leave inflight = true: name found, no more attempts needed.
-                                }
-                                _ => {
-                                    // No name this turn; allow the next turn to retry.
-                                    *inflight_flag.lock().await = false;
-                                }
-                            }
-                        });
-                    }
-                }
-
-                // Tool-use loop: ask the LLM, execute any tool calls, loop until only text
-                let mut tools = calendar_tools::available_tools(&state, &odb).await;
-                tools.push(call_control::end_call_tool());
-                let phone_for_tools = caller_phone.lock().await.clone().unwrap_or_default();
-
-                let turn = match run_tool_loop(
-                    &state,
-                    &odb,
-                    &profile,
-                    &current_prompt,
-                    &conversation,
-                    &tools,
-                    &csid,
-                    &phone_for_tools,
-                )
-                .await
-                {
-                    Ok(t) => t,
-                    Err(e) => {
-                        tracing::error!("LLM tool loop error: {e}");
-                        continue;
-                    }
-                };
-                let llm_ms = turn_started.elapsed().as_millis();
-                let ai_response = turn.text;
-
-                if ai_response.is_empty() {
-                    tracing::warn!("LLM returned empty final response");
-                    continue;
-                }
-
-                tracing::info!("Assistant: {ai_response}");
-
-                // Extract DTMF commands from response
-                // Hang-up decision: the tool, or (fallbacks for models that end the
-                // call in words) a verbal hang-up marker, or two farewells in a row.
-                let verbal_hangup = call_control::text_signals_hangup(&ai_response);
-                if call_control::is_farewell(&ai_response) || verbal_hangup {
-                    consecutive_farewells += 1;
-                } else {
-                    consecutive_farewells = 0;
-                }
-                let hang_up = turn.hang_up || verbal_hangup || consecutive_farewells >= 2;
-                if hang_up && !turn.hang_up {
-                    tracing::info!(
-                        "Hang-up fallback for {csid}: verbal_marker={verbal_hangup} consecutive_farewells={consecutive_farewells}"
-                    );
-                }
-                let ai_response = if verbal_hangup {
-                    call_control::strip_hangup_markers(&ai_response)
-                } else {
-                    ai_response
-                };
-
-                let (spoken_text, dtmf_commands) = dtmf::extract_dtmf_commands(&ai_response);
-
-                if !dtmf_commands.is_empty() {
-                    tracing::info!("DTMF commands detected: {:?}", dtmf_commands);
-                }
-
-                // Strip markdown before TTS — ElevenLabs reads asterisks, underscores,
-                // hash marks, and list bullets literally.
-                let spoken_text = strip_markdown(&spoken_text);
-
-                // Save assistant message (fire-and-forget)
-                {
-                    let db = odb.clone();
-                    let csid = csid.clone();
-                    let r = ai_response.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = db::save_message(&db, &csid, "assistant", &r).await {
-                            tracing::error!("Failed to save assistant message: {e}");
-                        }
-                    });
-                }
-
-                let sid = stream_sid.lock().await.clone();
-                let Some(sid) = sid else {
-                    tracing::warn!("No stream_sid available, cannot send audio");
-                    continue;
-                };
-
-                let mut sink = twilio_sink.lock().await;
-
-                // Clear any buffered audio first
-                let clear = twilio_msg::ClearMessage::new(sid.clone());
-                let clear_json = serde_json::to_string(&clear).unwrap();
-                if let Err(e) = sink.send(Message::Text(clear_json.into())).await {
-                    tracing::error!("Failed to send clear: {e}");
-                    break;
-                }
-
-                // Send spoken text as TTS if there's any
-                let mut tts_ms: u128 = 0;
-                let mut send_ms: u128 = 0;
-                let mut audio_bytes: usize = 0;
-                if !spoken_text.is_empty() {
-                    let active_voice = active_voice(&profile, &state.elevenlabs_voice_id);
-                    let tts_started = std::time::Instant::now();
-                    match elevenlabs::text_to_speech(
-                        &state.elevenlabs_api_key,
-                        &active_voice,
-                        &spoken_text,
-                    )
-                    .await
-                    {
-                        Ok(tts_audio) => {
-                            tts_ms = tts_started.elapsed().as_millis();
-                            audio_bytes = tts_audio.len();
-                            let send_started = std::time::Instant::now();
-                            for chunk in audio::chunk_audio(&tts_audio) {
-                                let payload = audio::encode_payload(chunk);
-                                let media = twilio_msg::OutboundMedia::new(sid.clone(), payload);
-                                let json = serde_json::to_string(&media).unwrap();
-                                if let Err(e) = sink.send(Message::Text(json.into())).await {
-                                    tracing::error!("Failed to send audio chunk: {e}");
-                                    break;
-                                }
-                            }
-                            send_ms = send_started.elapsed().as_millis();
-                        }
-                        Err(e) => {
-                            tracing::error!("ElevenLabs TTS error: {e}");
-                        }
-                    }
-                }
-
-                tracing::info!(
-                    target: "steve_assist::metrics",
-                    "turn call_sid={csid} turn={turn_index} llm_ms={llm_ms} tts_ms={tts_ms} send_ms={send_ms} total_ms={} audio_ms={} in_tokens={} out_tokens={} tool_rounds={}",
-                    turn_started.elapsed().as_millis(),
-                    audio_bytes / 8,
-                    turn.input_tokens,
-                    turn.output_tokens,
-                    turn.tool_rounds
-                );
-
-                // Send DTMF tones
-                for keys in &dtmf_commands {
-                    tracing::info!("Sending DTMF: {keys}");
-                    let tone_audio = dtmf::generate_dtmf_sequence(keys);
-                    for chunk in audio::chunk_audio(&tone_audio) {
-                        let payload = audio::encode_payload(chunk);
-                        let media = twilio_msg::OutboundMedia::new(sid.clone(), payload);
-                        let json = serde_json::to_string(&media).unwrap();
-                        if let Err(e) = sink.send(Message::Text(json.into())).await {
-                            tracing::error!("Failed to send DTMF chunk: {e}");
-                            break;
-                        }
-                    }
-                }
-
-                // The model ended the call: let the farewell play out, then close
-                // the stream. Closing ends a <Connect><Stream> call on Twilio and
-                // makes the Bluetooth bridge hang up; for Twilio also ask the REST
-                // API, so the call cannot linger if the stream close is missed.
-                if hang_up {
-                    let delay = call_control::playout_delay(audio_bytes);
-                    tracing::info!(
-                        "Ending call {csid} after farewell ({} ms playout)",
-                        delay.as_millis()
-                    );
-                    tokio::time::sleep(delay).await;
-                    if let Err(e) = sink.send(Message::Close(None)).await {
-                        tracing::warn!("Failed to close stream: {e}");
-                    }
-                    if call_control::is_twilio_call(&csid) {
-                        let (sid_acct, tok) = (
-                            state.twilio_account_sid.clone(),
-                            state.twilio_auth_token.clone(),
-                        );
-                        let csid = csid.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) =
-                                call_control::twilio_hangup(&sid_acct, &tok, &csid).await
-                            {
-                                tracing::warn!("Twilio hangup for {csid} failed: {e}");
-                            }
-                        });
-                    }
-                    break;
-                }
-            }
-        }
+        let ctx = CallCtx {
+            state: state.clone(),
+            sink: twilio_sink.clone(),
+            stream_sid: stream_sid.clone(),
+            call_sid: call_sid.clone(),
+            caller_phone: caller_phone.clone(),
+            caller_name: caller_name.clone(),
+            system_prompt: system_prompt.clone(),
+            conversation: conversation.clone(),
+            name_lookup_inflight: name_lookup_inflight.clone(),
+            call_profile: call_profile.clone(),
+            org: org.clone(),
+            eval: eval.clone(),
+            playback: playback.clone(),
+            user_speaking: Arc::new(AtomicBool::new(false)),
+            consecutive_farewells: Arc::new(AtomicU32::new(0)),
+        };
+        async move { run_turn_manager(ctx, speech_rx).await }
     };
 
     let max_call = call_control::max_call_duration();
@@ -777,6 +621,12 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                 });
             }
         }
+    }
+
+    // Evaluation calls leave no trace: no metering, no summary, no memories.
+    if eval.get().is_some() {
+        tracing::info!("Evaluation call ended");
+        return;
     }
 
     // Meter the call, whether or not there is anything to summarize.
@@ -1156,10 +1006,555 @@ struct TurnOutput {
     input_tokens: u32,
     output_tokens: u32,
     tool_rounds: u32,
+    /// The turn was cancelled (the caller kept talking) before it finished.
+    cancelled: bool,
 }
 
-/// Run one assistant turn with tool-use support. Appends the final assistant
-/// text to the shared conversation and returns it. Handles up to 4 tool-execution rounds.
+/// Everything the turn manager and its turns share for one call.
+#[derive(Clone)]
+struct CallCtx {
+    state: Arc<AppState>,
+    sink: WsSink,
+    stream_sid: Arc<Mutex<Option<String>>>,
+    call_sid: Arc<Mutex<Option<String>>>,
+    caller_phone: Arc<Mutex<Option<String>>>,
+    caller_name: Arc<Mutex<Option<String>>>,
+    system_prompt: Arc<Mutex<String>>,
+    conversation: Arc<Mutex<Vec<llm::Message>>>,
+    name_lookup_inflight: Arc<Mutex<bool>>,
+    call_profile: Arc<Mutex<Arc<AgentProfile>>>,
+    org: Arc<OnceLock<OrgDb>>,
+    eval: Arc<OnceLock<Arc<EvalBridge>>>,
+    playback: Arc<Mutex<Option<Playback>>>,
+    /// The caller is mid-turn (between StartOfTurn and EndOfTurn). A reply
+    /// that is ready waits rather than talk over them.
+    user_speaking: Arc<AtomicBool>,
+    consecutive_farewells: Arc<AtomicU32>,
+}
+
+/// A turn's lifecycle, decided once: it either starts speaking or is cancelled.
+const TURN_THINKING: u8 = 0;
+const TURN_SPEAKING: u8 = 1;
+const TURN_CANCELLED: u8 = 2;
+
+/// Longest a ready reply waits for the caller to finish a turn.
+const MAX_HOLD_FOR_CALLER: Duration = Duration::from_secs(8);
+
+struct TurnHandle {
+    phase: Arc<AtomicU8>,
+    join: tokio::task::JoinHandle<bool>,
+}
+
+impl TurnHandle {
+    /// Cancel the turn if it has not started speaking. True if cancelled.
+    fn try_cancel(&self) -> bool {
+        self.phase
+            .compare_exchange(
+                TURN_THINKING,
+                TURN_CANCELLED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+}
+
+impl CallCtx {
+    async fn is_playing(&self) -> bool {
+        self.playback
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|p| p.is_playing(Instant::now()))
+    }
+
+    /// Barge-in: stop Steve's audio at the caller's end and record in the
+    /// history what the caller actually heard of the reply.
+    async fn interrupt(&self) {
+        let now = Instant::now();
+        let Some(p) = self.playback.lock().await.take() else {
+            return;
+        };
+        if !p.is_playing(now) {
+            return;
+        }
+        let heard = p.heard_text(now);
+        let sid = self.stream_sid.lock().await.clone().unwrap_or_default();
+        let clear = serde_json::to_string(&twilio_msg::ClearMessage::new(sid.clone()))
+            .expect("serializable");
+        if let Err(e) = self
+            .sink
+            .lock()
+            .await
+            .send(Message::Text(clear.into()))
+            .await
+        {
+            tracing::warn!("Failed to send clear on barge-in: {e}");
+        }
+        {
+            let mut conv = self.conversation.lock().await;
+            for m in conv.iter_mut().rev() {
+                match m {
+                    llm::Message::Assistant(text) => {
+                        *text = turn_taking::interrupted_reply(&heard);
+                        break;
+                    }
+                    llm::Message::User(_) => break,
+                    _ => {}
+                }
+            }
+        }
+        let csid = self.call_sid.lock().await.clone().unwrap_or_default();
+        tracing::info!(
+            target: "steve_assist::metrics",
+            "barge_in call_sid={csid} heard_ms={} reply_ms={} heard_chars={} reply_chars={}",
+            now.saturating_duration_since(p.started).as_millis(),
+            p.duration.as_millis(),
+            heard.chars().count(),
+            p.text.chars().count()
+        );
+        if self.eval.get().is_some() {
+            EvalBridge::emit(
+                &self.sink,
+                &sid,
+                "assistant_interrupted",
+                json!({ "heardText": heard }),
+            )
+            .await;
+        }
+    }
+}
+
+/// Add the caller's words to the history. If the last message is already the
+/// caller's (their previous words were never answered), the two are joined
+/// into one turn.
+async fn push_user_text(conversation: &Mutex<Vec<llm::Message>>, text: &str) {
+    let mut conv = conversation.lock().await;
+    if let Some(llm::Message::User(prev)) = conv.last_mut() {
+        prev.push(' ');
+        prev.push_str(text);
+    } else {
+        conv.push(llm::Message::user_text(text.to_string()));
+    }
+}
+
+/// The turn manager: reads speech events, decides when the caller has the
+/// floor, and starts one turn at a time. Returns when the call should end.
+async fn run_turn_manager(ctx: CallCtx, mut speech_rx: tokio::sync::mpsc::Receiver<SpeechEvent>) {
+    let mut current: Option<TurnHandle> = None;
+    let mut caller = CallerTurn::default();
+    let mut turn_index: u32 = 0;
+
+    loop {
+        let event = tokio::select! {
+            event = speech_rx.recv() => match event {
+                Some(e) => e,
+                None => break,
+            },
+            hang_up = async { (&mut current.as_mut().expect("guarded by if").join).await },
+                if current.is_some() =>
+            {
+                current = None;
+                if matches!(hang_up, Ok(true)) {
+                    break;
+                }
+                continue;
+            }
+        };
+        // Speech can only be acted on once the stream is authorized.
+        if ctx.org.get().is_none() {
+            continue;
+        }
+
+        match &event {
+            SpeechEvent::TurnStarted(_) => ctx.user_speaking.store(true, Ordering::SeqCst),
+            SpeechEvent::TurnEnded(_) => ctx.user_speaking.store(false, Ordering::SeqCst),
+            SpeechEvent::Partial(_) => {}
+        }
+        let decision = turn_taking::decide(&mut caller, &event, ctx.is_playing().await);
+        if decision.interrupt {
+            ctx.interrupt().await;
+        }
+        if decision.ignored_backchannel {
+            tracing::info!("Backchannel while speaking, not answered: {event:?}");
+        }
+        if decision.answer {
+            let SpeechEvent::TurnEnded(words) = event else {
+                continue;
+            };
+            // A reply still being prepared for the caller's previous words is
+            // dropped; the history joins both into one turn and it is answered
+            // once. A reply already speaking is left to the barge-in logic.
+            if let Some(prev) = current.take() {
+                if prev.try_cancel() {
+                    tracing::info!("Caller kept talking; reworking the reply with: {words}");
+                }
+                if matches!(prev.join.await, Ok(true)) {
+                    break;
+                }
+            }
+            turn_index += 1;
+            let phase = Arc::new(AtomicU8::new(TURN_THINKING));
+            let join = tokio::spawn(run_turn(ctx.clone(), words, turn_index, phase.clone()));
+            current = Some(TurnHandle { phase, join });
+        }
+    }
+    if let Some(cur) = current {
+        let _ = cur.join.await;
+    }
+}
+
+/// One turn: record the caller's words, run the model and its tools, then
+/// speak the reply unless the turn was cancelled first. Returns true when the
+/// call has ended (the reply was a farewell and the stream is closed).
+async fn run_turn(ctx: CallCtx, transcript: String, turn_index: u32, phase: Arc<AtomicU8>) -> bool {
+    let state = &ctx.state;
+    let Some(odb) = ctx.org.get().cloned() else {
+        return false;
+    };
+    let turn_started = Instant::now();
+    let csid = ctx.call_sid.lock().await.clone().unwrap_or_default();
+    let profile = ctx.call_profile.lock().await.clone();
+    let eval_bridge = ctx.eval.get().cloned();
+    let sid = ctx.stream_sid.lock().await.clone().unwrap_or_default();
+
+    if eval_bridge.is_some() {
+        EvalBridge::emit(&ctx.sink, &sid, "transcript", json!({ "text": transcript })).await;
+    }
+    push_user_text(&ctx.conversation, &transcript).await;
+
+    // Save user message (fire-and-forget)
+    if eval_bridge.is_none() {
+        let db = odb.clone();
+        let csid = csid.clone();
+        let t = transcript.clone();
+        tokio::spawn(async move {
+            if let Err(e) = db::save_message(&db, &csid, "user", &t).await {
+                tracing::error!("Failed to save user message: {e}");
+            }
+        });
+    }
+
+    // For an unknown caller, try to extract a name from each turn until
+    // one is found. Callers often open with "hello" and give their name
+    // a turn or two later, so this can't be limited to the first exchange.
+    let unknown_caller = eval_bridge.is_none() && ctx.caller_name.lock().await.is_none();
+    if unknown_caller {
+        let mut inflight = ctx.name_lookup_inflight.lock().await;
+        if !*inflight {
+            *inflight = true;
+            drop(inflight);
+            let llm = state.llm.clone();
+            let t = transcript.clone();
+            let cn = ctx.caller_name.clone();
+            let cp = ctx.caller_phone.clone();
+            let sp = ctx.system_prompt.clone();
+            let db = odb.clone();
+            let md = state.memory_depth;
+            let profile = profile.clone();
+            let inflight_flag = ctx.name_lookup_inflight.clone();
+            tokio::spawn(async move {
+                match assistant::extract_name(llm.as_ref(), &t, &profile.agent_name).await {
+                    Ok(Some(name)) => {
+                        tracing::info!("Extracted caller name: {name}");
+                        *cn.lock().await = Some(name.clone());
+                        let phone = cp.lock().await.clone().unwrap_or_default();
+                        if !phone.is_empty() {
+                            if let Err(e) = db::upsert_caller(&db, &phone, &name).await {
+                                tracing::error!("Failed to save caller: {e}");
+                            }
+                            let memories =
+                                db::get_memories(&db, &phone, md).await.unwrap_or_default();
+                            *sp.lock().await = assistant::build_system_prompt(
+                                &profile,
+                                &phone,
+                                Some(&name),
+                                &memories,
+                            );
+                        }
+                        // Leave inflight = true: name found, no more attempts needed.
+                    }
+                    _ => {
+                        // No name this turn; allow the next turn to retry.
+                        *inflight_flag.lock().await = false;
+                    }
+                }
+            });
+        }
+    }
+
+    // Tool-use loop: ask the LLM, execute any tool calls, loop until only text
+    let current_prompt = ctx.system_prompt.lock().await.clone();
+    let mut tools = match &eval_bridge {
+        Some(bridge) => bridge.session.llm_tools(),
+        None => calendar_tools::available_tools(state, &odb).await,
+    };
+    tools.push(call_control::end_call_tool());
+    let phone_for_tools = ctx.caller_phone.lock().await.clone().unwrap_or_default();
+    let eval_ctx = eval_bridge.as_deref().map(|bridge| EvalCtx {
+        bridge,
+        sink: &ctx.sink,
+        stream_sid: &sid,
+    });
+    let turn = match run_tool_loop(
+        state,
+        &odb,
+        &profile,
+        &current_prompt,
+        &ctx.conversation,
+        &tools,
+        &csid,
+        &phone_for_tools,
+        eval_ctx,
+        &phase,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!("LLM tool loop error: {e}");
+            return false;
+        }
+    };
+    if turn.cancelled {
+        tracing::info!("Turn {turn_index} of {csid} cancelled before speaking");
+        return false;
+    }
+    let llm_ms = turn_started.elapsed().as_millis();
+    let ai_response = turn.text.clone();
+    if ai_response.is_empty() {
+        tracing::warn!("LLM returned empty final response");
+        return false;
+    }
+    tracing::info!("Assistant: {ai_response}");
+
+    // Hang-up decision: the tool, or (fallbacks for models that end the
+    // call in words) a verbal hang-up marker, or two farewells in a row.
+    let verbal_hangup = call_control::text_signals_hangup(&ai_response);
+    let farewells = if call_control::is_farewell(&ai_response) || verbal_hangup {
+        ctx.consecutive_farewells.fetch_add(1, Ordering::SeqCst) + 1
+    } else {
+        ctx.consecutive_farewells.store(0, Ordering::SeqCst);
+        0
+    };
+    let hang_up = turn.hang_up || verbal_hangup || farewells >= 2;
+    if hang_up && !turn.hang_up {
+        tracing::info!(
+            "Hang-up fallback for {csid}: verbal_marker={verbal_hangup} consecutive_farewells={farewells}"
+        );
+    }
+    let ai_response = if verbal_hangup {
+        call_control::strip_hangup_markers(&ai_response)
+    } else {
+        ai_response
+    };
+    let (spoken_text, dtmf_commands) = dtmf::extract_dtmf_commands(&ai_response);
+    if !dtmf_commands.is_empty() {
+        tracing::info!("DTMF commands detected: {:?}", dtmf_commands);
+    }
+    // Strip markdown before TTS — ElevenLabs reads asterisks, underscores,
+    // hash marks, and list bullets literally.
+    let spoken_text = strip_markdown(&spoken_text);
+
+    // Synthesize before committing, so a caller who keeps talking can still
+    // cancel the reply while it is being prepared.
+    let mut tts_ms: u128 = 0;
+    let mut tts_audio: Vec<u8> = Vec::new();
+    if !spoken_text.is_empty() {
+        let voice = active_voice(&profile, &state.elevenlabs_voice_id);
+        let tts_started = Instant::now();
+        match elevenlabs::text_to_speech(&state.elevenlabs_api_key, &voice, &spoken_text).await {
+            Ok(a) => {
+                tts_ms = tts_started.elapsed().as_millis();
+                tts_audio = a;
+            }
+            Err(e) => tracing::error!("ElevenLabs TTS error: {e}"),
+        }
+    }
+
+    // Never talk over a caller who is mid-sentence: wait for their turn to end
+    // (the manager then cancels this reply and answers both parts together).
+    let hold_started = Instant::now();
+    while ctx.user_speaking.load(Ordering::SeqCst)
+        && phase.load(Ordering::SeqCst) == TURN_THINKING
+        && hold_started.elapsed() < MAX_HOLD_FOR_CALLER
+    {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    if phase
+        .compare_exchange(
+            TURN_THINKING,
+            TURN_SPEAKING,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        tracing::info!("Turn {turn_index} of {csid} cancelled before speaking");
+        return false;
+    }
+
+    // Committed: the reply enters the history and goes out.
+    ctx.conversation
+        .lock()
+        .await
+        .push(llm::Message::assistant_text(turn.text.clone()));
+    if eval_bridge.is_some() {
+        EvalBridge::emit(
+            &ctx.sink,
+            &sid,
+            "assistant_text",
+            json!({
+                "text": spoken_text,
+                "model": profile.model,
+                "usage": {
+                    "inputTokens": turn.input_tokens,
+                    "outputTokens": turn.output_tokens,
+                    "toolRounds": turn.tool_rounds,
+                    "llmMs": llm_ms as u64,
+                },
+            }),
+        )
+        .await;
+    } else {
+        let db = odb.clone();
+        let csid = csid.clone();
+        let r = ai_response.clone();
+        tokio::spawn(async move {
+            if let Err(e) = db::save_message(&db, &csid, "assistant", &r).await {
+                tracing::error!("Failed to save assistant message: {e}");
+            }
+        });
+    }
+
+    let send_started = Instant::now();
+    let audio_bytes = tts_audio.len();
+    {
+        let mut sink = ctx.sink.lock().await;
+        // Drop anything still buffered from an earlier reply.
+        let clear = serde_json::to_string(&twilio_msg::ClearMessage::new(sid.clone()))
+            .expect("serializable");
+        if let Err(e) = sink.send(Message::Text(clear.into())).await {
+            tracing::error!("Failed to send clear: {e}");
+            return true;
+        }
+        for chunk in audio::chunk_audio(&tts_audio) {
+            let media = twilio_msg::OutboundMedia::new(sid.clone(), audio::encode_payload(chunk));
+            let json = serde_json::to_string(&media).expect("serializable");
+            if let Err(e) = sink.send(Message::Text(json.into())).await {
+                tracing::error!("Failed to send audio chunk: {e}");
+                break;
+            }
+        }
+        for keys in &dtmf_commands {
+            tracing::info!("Sending DTMF: {keys}");
+            let tone_audio = dtmf::generate_dtmf_sequence(keys);
+            for chunk in audio::chunk_audio(&tone_audio) {
+                let media =
+                    twilio_msg::OutboundMedia::new(sid.clone(), audio::encode_payload(chunk));
+                let json = serde_json::to_string(&media).expect("serializable");
+                if let Err(e) = sink.send(Message::Text(json.into())).await {
+                    tracing::error!("Failed to send DTMF chunk: {e}");
+                    break;
+                }
+            }
+        }
+        // Twilio echoes this mark once everything before it has played.
+        let mark_name = format!("reply-{turn_index}");
+        if audio_bytes > 0 {
+            let mark = twilio_msg::MarkMessage::new(sid.clone(), mark_name.clone());
+            let json = serde_json::to_string(&mark).expect("serializable");
+            if let Err(e) = sink.send(Message::Text(json.into())).await {
+                tracing::warn!("Failed to send mark: {e}");
+            }
+            *ctx.playback.lock().await = Some(Playback::new(
+                spoken_text.clone(),
+                mark_name,
+                audio_bytes,
+                send_started,
+            ));
+        }
+    }
+    let send_ms = send_started.elapsed().as_millis();
+
+    tracing::info!(
+        target: "steve_assist::metrics",
+        "turn call_sid={csid} turn={turn_index} llm_ms={llm_ms} tts_ms={tts_ms} send_ms={send_ms} total_ms={} audio_ms={} in_tokens={} out_tokens={} tool_rounds={}",
+        turn_started.elapsed().as_millis(),
+        audio_bytes / 8,
+        turn.input_tokens,
+        turn.output_tokens,
+        turn.tool_rounds
+    );
+
+    // The model ended the call: let the farewell play out, then close
+    // the stream. Closing ends a <Connect><Stream> call on Twilio and
+    // makes the Bluetooth bridge hang up; for Twilio also ask the REST
+    // API, so the call cannot linger if the stream close is missed.
+    if hang_up {
+        let delay = call_control::playout_delay(audio_bytes);
+        tracing::info!(
+            "Ending call {csid} after farewell ({} ms playout)",
+            delay.as_millis()
+        );
+        tokio::time::sleep(delay).await;
+        if let Err(e) = ctx.sink.lock().await.send(Message::Close(None)).await {
+            tracing::warn!("Failed to close stream: {e}");
+        }
+        if call_control::is_twilio_call(&csid) {
+            let (sid_acct, tok) = (
+                state.twilio_account_sid.clone(),
+                state.twilio_auth_token.clone(),
+            );
+            let csid = csid.clone();
+            tokio::spawn(async move {
+                if let Err(e) = call_control::twilio_hangup(&sid_acct, &tok, &csid).await {
+                    tracing::warn!("Twilio hangup for {csid} failed: {e}");
+                }
+            });
+        }
+        return true;
+    }
+    false
+}
+
+/// Where an evaluation call's tool calls go: back to the harness over the
+/// call's own WebSocket.
+#[derive(Clone, Copy)]
+struct EvalCtx<'a> {
+    bridge: &'a EvalBridge,
+    sink: &'a WsSink,
+    stream_sid: &'a str,
+}
+
+/// Speak `text` on the stream: ElevenLabs TTS, then the μ-law chunks.
+/// Returns the number of audio bytes sent.
+async fn speak(
+    state: &AppState,
+    profile: &AgentProfile,
+    sink: &WsSink,
+    stream_sid: &str,
+    text: &str,
+) -> Result<usize, String> {
+    let voice = active_voice(profile, &state.elevenlabs_voice_id);
+    let tts_audio =
+        elevenlabs::text_to_speech(&state.elevenlabs_api_key, &voice, &strip_markdown(text))
+            .await
+            .map_err(|e| e.to_string())?;
+    let mut sink = sink.lock().await;
+    for chunk in audio::chunk_audio(&tts_audio) {
+        let media =
+            twilio_msg::OutboundMedia::new(stream_sid.to_string(), audio::encode_payload(chunk));
+        let json = serde_json::to_string(&media).map_err(|e| e.to_string())?;
+        sink.send(Message::Text(json.into()))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(tts_audio.len())
+}
+
+/// Run one assistant turn with tool-use support. Tool traffic goes into the
+/// shared conversation as it happens; the final text is returned, not added. Handles up to 4 tool-execution rounds.
 #[allow(clippy::too_many_arguments)]
 async fn run_tool_loop(
     state: &Arc<AppState>,
@@ -1170,13 +1565,29 @@ async fn run_tool_loop(
     tools: &[llm::Tool],
     call_sid: &str,
     caller_phone: &str,
+    eval: Option<EvalCtx<'_>>,
+    phase: &AtomicU8,
 ) -> Result<TurnOutput, Box<dyn std::error::Error + Send + Sync>> {
     const MAX_ROUNDS: usize = 4;
     let mut input_tokens = 0u32;
     let mut output_tokens = 0u32;
     let mut hang_up = false;
+    // Cancellation is cooperative: checked before each model call and before
+    // tools run, so a tool is never cut off half-way and the history never
+    // holds a tool call without its result.
+    let cancelled = |input_tokens, output_tokens, round: usize| TurnOutput {
+        text: String::new(),
+        hang_up: false,
+        input_tokens,
+        output_tokens,
+        tool_rounds: round as u32,
+        cancelled: true,
+    };
 
     for round in 0..MAX_ROUNDS {
+        if phase.load(Ordering::SeqCst) == TURN_CANCELLED {
+            return Ok(cancelled(input_tokens, output_tokens, round));
+        }
         let conv_snapshot = conversation.lock().await.clone();
         let ctx = calendar_tools::ToolContext {
             state,
@@ -1229,18 +1640,19 @@ async fn run_tool_loop(
         }
 
         if completion.tool_calls.is_empty() {
-            // Terminal text response
-            conversation
-                .lock()
-                .await
-                .push(llm::Message::assistant_text(completion.text.clone()));
+            // Terminal text response. The caller adds it to the history once
+            // it is actually spoken.
             return Ok(TurnOutput {
                 text: completion.text,
                 hang_up,
                 input_tokens,
                 output_tokens,
                 tool_rounds: round as u32,
+                cancelled: false,
             });
+        }
+        if phase.load(Ordering::SeqCst) == TURN_CANCELLED {
+            return Ok(cancelled(input_tokens, output_tokens, round));
         }
 
         // Execute each tool, then record the request and its results in history
@@ -1254,6 +1666,8 @@ async fn run_tool_loop(
                 );
                 hang_up = true;
                 call_control::end_call_result()
+            } else if let Some(ev) = &eval {
+                ev.bridge.call_tool(ev.sink, ev.stream_sid, call).await
             } else {
                 calendar_tools::dispatch(&ctx, &call.name, &call.input).await
             };
@@ -1293,16 +1707,13 @@ async fn run_tool_loop(
     if completion.truncated {
         completion.text = first_sentence(&completion.text).to_string();
     }
-    conversation
-        .lock()
-        .await
-        .push(llm::Message::assistant_text(completion.text.clone()));
     Ok(TurnOutput {
         text: completion.text,
         hang_up,
         input_tokens,
         output_tokens,
         tool_rounds: MAX_ROUNDS as u32,
+        cancelled: false,
     })
 }
 
@@ -1368,4 +1779,384 @@ mod tests {
         assert_eq!(strip_markdown("## Hi `there`_!_"), "Hi there!");
         assert_eq!(strip_markdown("a - 1"), "a - 1");
     }
+}
+
+/// Turn-taking end to end: the real turn manager, turn tasks and barge-in code
+/// on a real WebSocket, with a fake model, a fake ElevenLabs and a scripted
+/// "Twilio" client. Firestore is a client pointed at a socket that never
+/// answers, which an evaluation call never touches.
+#[cfg(test)]
+mod turn_taking_e2e {
+    use super::*;
+    use async_trait::async_trait;
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::routing::{get, post};
+    use std::collections::VecDeque;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    use crate::services::eval_mode::EvalSession;
+    use crate::services::llm::{Completion, CompletionRequest, LlmError, LlmProvider};
+    use crate::services::tokens::Signer;
+
+    /// Replies in order, each after a delay; records every request's history.
+    struct FakeLlm {
+        replies: std::sync::Mutex<VecDeque<(u64, String)>>,
+        seen: std::sync::Mutex<Vec<Vec<llm::Message>>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for FakeLlm {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn default_model(&self) -> &str {
+            "fake-model"
+        }
+        async fn complete(&self, req: CompletionRequest<'_>) -> Result<Completion, LlmError> {
+            self.seen.lock().unwrap().push(req.messages.to_vec());
+            let (delay, text) = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((0, "Okay.".into()));
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            Ok(Completion {
+                text,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Fake ElevenLabs: 50 ms of mu-law silence per character of text.
+    async fn start_fake_tts() -> String {
+        let app = axum::Router::new().route(
+            "/v1/text-to-speech/:voice",
+            post(|body: axum::Json<serde_json::Value>| async move {
+                let n = body["text"].as_str().unwrap_or("").chars().count() * 400;
+                vec![0xFFu8; n]
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    async fn offline_firestore() -> firestore::FirestoreDb {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        let key = std::env::temp_dir().join("steve-turn-test-sa.json");
+        std::fs::write(&key, TEST_SERVICE_ACCOUNT).unwrap();
+        // SAFETY: set once, before any other thread of this test reads them.
+        unsafe {
+            std::env::set_var("FIRESTORE_EMULATOR_HOST", addr.to_string());
+            std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", &key);
+        }
+        db::init("demo-turn-test").await.expect("offline firestore")
+    }
+
+    struct Harness {
+        speech: mpsc::Sender<SpeechEvent>,
+        client: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        llm: Arc<FakeLlm>,
+        conversation: Arc<Mutex<Vec<llm::Message>>>,
+    }
+
+    async fn harness(fs: &firestore::FirestoreDb, replies: Vec<(u64, &str)>) -> Harness {
+        let llm = Arc::new(FakeLlm {
+            replies: std::sync::Mutex::new(
+                replies
+                    .into_iter()
+                    .map(|(d, t)| (d, t.to_string()))
+                    .collect(),
+            ),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(AppState {
+            llm: llm.clone(),
+            elevenlabs_api_key: "test".into(),
+            elevenlabs_voice_id: "voice".into(),
+            server_port: 0,
+            firestore_db: fs.clone(),
+            memory_depth: 5,
+            deepgram_api_key: None,
+            platform_admins: vec![],
+            open_signup: false,
+            default_org_id: None,
+            signer: Signer::new(b"test-secret"),
+            twilio_account_sid: "AC".into(),
+            twilio_auth_token: "tok".into(),
+            twilio_phone_number: "+15550000000".into(),
+            server_host: "localhost".into(),
+            google_oauth: None,
+            dashboard_origin: "http://localhost".into(),
+            stripe: None,
+        });
+        let conversation: Arc<Mutex<Vec<llm::Message>>> = Arc::new(Mutex::new(Vec::new()));
+        let (speech_tx, speech_rx) = mpsc::channel::<SpeechEvent>(64);
+        let speech_rx = Arc::new(Mutex::new(Some(speech_rx)));
+        let odb = OrgDb::new(fs, "org1").unwrap();
+
+        let conv = conversation.clone();
+        let app = axum::Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let (state, conv, speech_rx, odb) =
+                    (state.clone(), conv.clone(), speech_rx.clone(), odb.clone());
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        let (sink, mut stream) = socket.split();
+                        let org = Arc::new(OnceLock::new());
+                        let _ = org.set(odb);
+                        let eval = Arc::new(OnceLock::new());
+                        let _ = eval.set(Arc::new(EvalBridge::new(EvalSession {
+                            system_prompt: "You are a receptionist.".into(),
+                            current_date_time: "2026-06-10 09:30".into(),
+                            tools: vec![],
+                            greeting: None,
+                            model: None,
+                        })));
+                        let ctx = CallCtx {
+                            state: state.clone(),
+                            sink: Arc::new(Mutex::new(sink)),
+                            stream_sid: Arc::new(Mutex::new(Some("MZtest".into()))),
+                            call_sid: Arc::new(Mutex::new(Some("EVAtest".into()))),
+                            caller_phone: Arc::new(Mutex::new(Some("+15550100000".into()))),
+                            caller_name: Arc::new(Mutex::new(None)),
+                            system_prompt: Arc::new(Mutex::new("prompt".into())),
+                            conversation: conv,
+                            name_lookup_inflight: Arc::new(Mutex::new(false)),
+                            call_profile: Arc::new(Mutex::new(Arc::new(
+                                state.template_profile(""),
+                            ))),
+                            org,
+                            eval,
+                            playback: Arc::new(Mutex::new(None)),
+                            user_speaking: Arc::new(AtomicBool::new(false)),
+                            consecutive_farewells: Arc::new(AtomicU32::new(0)),
+                        };
+                        // Inbound side, as in the Twilio task: mark echoes.
+                        let playback = ctx.playback.clone();
+                        tokio::spawn(async move {
+                            while let Some(Ok(Message::Text(t))) = stream.next().await {
+                                if let Ok(twilio_msg::TwilioInbound::Mark { mark }) =
+                                    serde_json::from_str(&t)
+                                    && let Some(p) = playback.lock().await.as_mut()
+                                    && p.mark == mark.name
+                                {
+                                    p.done = true;
+                                }
+                            }
+                        });
+                        let rx = speech_rx.lock().await.take().unwrap();
+                        run_turn_manager(ctx, rx).await;
+                    })
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let (client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        Harness {
+            speech: speech_tx,
+            client,
+            llm,
+            conversation,
+        }
+    }
+
+    impl Harness {
+        async fn say(&self, e: SpeechEvent) {
+            self.speech.send(e).await.unwrap();
+        }
+        /// Events (other than media) received within `ms`, plus the media count.
+        async fn collect(&mut self, ms: u64) -> (Vec<serde_json::Value>, usize) {
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            let (mut events, mut media) = (Vec::new(), 0);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(left, self.client.next()).await {
+                    Ok(Some(Ok(WsMsg::Text(t)))) => {
+                        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                        if v["event"] == "media" {
+                            media += 1;
+                        } else {
+                            events.push(v);
+                        }
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    _ => break,
+                }
+            }
+            (events, media)
+        }
+        async fn echo_mark(&mut self, name: &str) {
+            self.client
+                .send(WsMsg::Text(
+                    json!({"event":"mark","streamSid":"MZtest","mark":{"name":name}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+        }
+        fn llm_calls(&self) -> usize {
+            self.llm.seen.lock().unwrap().len()
+        }
+    }
+
+    fn kinds(events: &[serde_json::Value]) -> Vec<String> {
+        events
+            .iter()
+            .map(|e| e["event"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    const LONG: &str = "We are open Monday to Friday from nine in the morning until six in the evening, and on Saturdays until noon.";
+
+    #[tokio::test]
+    async fn turn_taking_scenarios() {
+        let tts = start_fake_tts().await;
+        // SAFETY: single test function; nothing else reads this concurrently.
+        unsafe { std::env::set_var("ELEVENLABS_BASE_URL", &tts) };
+        let fs = offline_firestore().await;
+
+        // 1. Barge-in: the caller talks over a long reply. Steve clears its
+        //    audio, and the history keeps only what the caller heard.
+        let mut h = harness(&fs, vec![(0, LONG), (0, "Yes, Sunday from ten to two.")]).await;
+        h.say(SpeechEvent::TurnEnded("What are your hours?".into()))
+            .await;
+        let (ev, media) = h.collect(600).await;
+        assert_eq!(
+            kinds(&ev),
+            ["transcript", "assistant_text", "clear", "mark"]
+        );
+        assert!(media > 0);
+        h.say(SpeechEvent::TurnStarted("Actually wait".into()))
+            .await;
+        let (ev, _) = h.collect(300).await;
+        assert_eq!(kinds(&ev), ["clear", "assistant_interrupted"], "barge-in");
+        let heard = ev[1]["heardText"].as_str().unwrap().to_string();
+        assert!(
+            !heard.is_empty() && heard.len() < LONG.len(),
+            "heard: {heard}"
+        );
+        h.say(SpeechEvent::TurnEnded(
+            "Actually wait, are you open on Sunday?".into(),
+        ))
+        .await;
+        let (ev, _) = h.collect(600).await;
+        assert!(kinds(&ev).contains(&"assistant_text".to_string()));
+        let second = h.llm.seen.lock().unwrap()[1].clone();
+        let llm::Message::Assistant(cut) = &second[1] else {
+            panic!("history: {second:?}")
+        };
+        assert_eq!(cut, &format!("{heard}... [interrupted by the caller]"));
+        assert!(
+            matches!(&second[2], llm::Message::User(t) if t == "Actually wait, are you open on Sunday?")
+        );
+
+        // 2. A backchannel over Steve's speech: no interruption, no answer.
+        let mut h = harness(&fs, vec![(0, LONG)]).await;
+        h.say(SpeechEvent::TurnEnded("What are your hours?".into()))
+            .await;
+        h.collect(500).await;
+        h.say(SpeechEvent::TurnStarted("uh-huh".into())).await;
+        h.say(SpeechEvent::Partial("uh-huh".into())).await;
+        h.say(SpeechEvent::TurnEnded("Uh-huh.".into())).await;
+        let (ev, _) = h.collect(500).await;
+        assert!(kinds(&ev).is_empty(), "backchannel caused {:?}", kinds(&ev));
+        assert_eq!(h.llm_calls(), 1);
+
+        // 3. The caller keeps talking while Steve is still thinking: the
+        //    unspoken reply is dropped and both parts are answered once.
+        let mut h = harness(
+            &fs,
+            vec![(500, "Sure, what day?"), (0, "Tuesday morning works.")],
+        )
+        .await;
+        h.say(SpeechEvent::TurnEnded(
+            "I'd like to book an appointment".into(),
+        ))
+        .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        h.say(SpeechEvent::TurnStarted("for".into())).await;
+        h.say(SpeechEvent::TurnEnded("for Tuesday morning".into()))
+            .await;
+        let (ev, _) = h.collect(1500).await;
+        let spoken: Vec<_> = ev
+            .iter()
+            .filter(|e| e["event"] == "assistant_text")
+            .map(|e| e["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(spoken, ["Tuesday morning works."]);
+        let last = h.llm.seen.lock().unwrap().last().unwrap().clone();
+        assert!(
+            matches!(last.as_slice(), [llm::Message::User(t)] if t == "I'd like to book an appointment for Tuesday morning"),
+            "{last:?}"
+        );
+
+        // 4. A reply ready while the caller is mid-sentence waits for them.
+        let mut h = harness(&fs, vec![(100, "First thoughts."), (0, "Got it, Friday.")]).await;
+        h.say(SpeechEvent::TurnEnded(
+            "Hi, I need to move my appointment".into(),
+        ))
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        h.say(SpeechEvent::TurnStarted("to".into())).await;
+        let (ev, media) = h.collect(700).await;
+        assert!(
+            !kinds(&ev).contains(&"assistant_text".to_string()) && media == 0,
+            "talked over the caller: {:?}",
+            kinds(&ev)
+        );
+        h.say(SpeechEvent::TurnEnded("to Friday".into())).await;
+        let (ev, _) = h.collect(700).await;
+        let spoken: Vec<_> = ev
+            .iter()
+            .filter(|e| e["event"] == "assistant_text")
+            .map(|e| e["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(spoken, ["Got it, Friday."]);
+
+        // 5. Once the mark comes back the reply has played: speaking is not a barge-in.
+        let mut h = harness(&fs, vec![(0, "Hello!"), (0, "Hi again.")]).await;
+        h.say(SpeechEvent::TurnEnded("Hello?".into())).await;
+        let (ev, _) = h.collect(300).await;
+        let mark = ev.iter().find(|e| e["event"] == "mark").unwrap()["mark"]["name"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        h.echo_mark(&mark).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        h.say(SpeechEvent::TurnStarted("Are you".into())).await;
+        h.say(SpeechEvent::TurnEnded("Are you there?".into())).await;
+        let (ev, _) = h.collect(500).await;
+        assert!(!kinds(&ev).contains(&"assistant_interrupted".to_string()));
+        let conv = h.conversation.lock().await.clone();
+        assert!(
+            matches!(&conv[1], llm::Message::Assistant(t) if t == "Hello!"),
+            "{conv:?}"
+        );
+    }
+
+    /// Throwaway credentials for the offline Firestore client; never used to
+    /// sign anything that leaves the test.
+    const TEST_SERVICE_ACCOUNT: &str = r#"{"type":"service_account","project_id":"demo-turn-test","private_key_id":"test","private_key":"-----BEGIN PRIVATE KEY-----\nnot-a-real-key\n-----END PRIVATE KEY-----\n","client_email":"test@demo-turn-test.iam.gserviceaccount.com","client_id":"1","token_uri":"http://127.0.0.1:1/token"}"#;
 }
