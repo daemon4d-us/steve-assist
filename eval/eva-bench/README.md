@@ -62,7 +62,7 @@ python3 summarize.py eva/output/steve-nemotron-airline-* eva/output/steve-claude
 ## Reading the results fairly
 
 - **Steve is tested as deployed:** its own STT, endpointing (Deepgram, 300 ms), TTS voice and guards. The only differences from a real call are EVA's fixed greeting and the domain instructions in place of a business profile.
-- **Barge-in:** Steve does not stop speaking when the caller talks over it. EVA's turn-taking metric will show this.
+- **Barge-in:** Steve stops speaking when the caller talks over it (Deepgram Flux turn events), ignores backchannels such as "uh-huh", and the bridge echoes Twilio marks so Steve knows what was heard. Interrupted replies are logged EVA's way, as the heard part plus ` [interrupted]`. Running with `DEEPGRAM_MODEL=nova-3` turns barge-in off, which makes a useful before/after comparison on EVA's turn-taking metric.
 - **Latency:** the bridge measures from the end of the caller's speech (the simulator's VAD) to Steve's first audio, as for the other systems. The PSTN leg is not included, and neither is it for anyone else.
 - **Only compare runs that used the same caller and clean audio.** EVA's noise and accent perturbations are available (`EVA_PERTURBATION__*`) for a robustness section later.
 

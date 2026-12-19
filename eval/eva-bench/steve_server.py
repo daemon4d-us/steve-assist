@@ -18,11 +18,14 @@ the same socket:
 - ``assistant_text``  {text, model, usage}   what Steve is about to speak
 - ``tool_call``       {toolCall: {id, name, arguments}}  answered with
   ``tool_result`` {id, result}; the bridge runs it through EVA's ToolExecutor
-- ``media`` / ``clear``                      audio, exactly as to Twilio
+- ``assistant_interrupted`` {heardText}      the caller barged in; only this was heard
+- ``media`` / ``clear`` / ``mark``           audio, exactly as to Twilio
 
 Steve sends each reply's audio in one burst, as Twilio buffers it; the bridge
 paces it to the simulator in real time so the simulator's turn detection sees
-a natural stream, and drops queued audio on ``clear`` like Twilio does.
+a natural stream. Like Twilio, it echoes each ``mark`` back to Steve when
+playback reaches it, and on ``clear`` drops the queued audio and echoes the
+pending marks at once; Steve uses the echoes to know what the caller heard.
 
 Config (``EVA_FRAMEWORK=steve``)::
 
@@ -227,7 +230,8 @@ class SteveAssistantServer(AbstractAssistantServer):
         last_sent_to_steve = time.monotonic()
         steve_closed = asyncio.Event()
 
-        audio_queue: asyncio.Queue[tuple[bytes, bytes, bool]] = asyncio.Queue()
+        # Items: ("audio", mulaw, pcm, turn_start) or ("mark", name, None, False).
+        audio_queue: asyncio.Queue[tuple[str, Any, Any, bool]] = asyncio.Queue()
         user_upsampler = MulawStreamUpsampler(self._audio_sample_rate)
         assistant_upsampler = MulawStreamUpsampler(self._audio_sample_rate)
 
@@ -264,6 +268,28 @@ class SteveAssistantServer(AbstractAssistantServer):
                     return
                 if payload.get("event") == "media":
                     last_sent_to_steve = time.monotonic()
+
+        async def echo_mark(name: str) -> None:
+            await send_steve({"event": "mark", "streamSid": steve_sid, "mark": {"name": name}})
+
+        def mark_last_assistant_interrupted(heard: str) -> None:
+            """Rewrite the last assistant turn to what the caller heard, EVA's way."""
+            nonlocal pending_text
+            label = f"{heard} [interrupted]" if heard else "[interrupted]"
+            if pending_text is not None:  # its audio never started
+                pending_text = None
+                self.audit_log.append_assistant_output(label, timestamp_ms=now_ms())
+            else:
+                for entry in reversed(self.audit_log.transcript):
+                    if entry.get("message_type") == "assistant":
+                        entry["value"] = label
+                        break
+                for m in reversed(self.audit_log.conversation_messages):
+                    if getattr(m, "role", None) is not None and str(m.role).lower().endswith("assistant"):
+                        m.content = label
+                        break
+            self._fw_log.s2s_transcript(heard)
+            self._fw_log.turn_end(was_interrupted=True)
 
         try:
             await send_steve({"event": "connected", "protocol": "Call", "version": "1.0.0"})
@@ -379,11 +405,20 @@ class SteveAssistantServer(AbstractAssistantServer):
                                 if len(chunk) < MULAW_CHUNK_SIZE:
                                     chunk = chunk + ULAW_SILENCE[: MULAW_CHUNK_SIZE - len(chunk)]
                                 pcm = assistant_upsampler.process(chunk)
-                                await audio_queue.put((chunk, pcm, next_audio_starts_turn))
+                                await audio_queue.put(("audio", chunk, pcm, next_audio_starts_turn))
                                 next_audio_starts_turn = False
+                        elif event == "mark":
+                            await audio_queue.put(("mark", (msg.get("mark") or {}).get("name", ""), None, False))
                         elif event == "clear":
+                            # Like Twilio: drop queued audio, echo pending marks now.
                             while not audio_queue.empty():
-                                audio_queue.get_nowait()
+                                kind, value, _, _ = audio_queue.get_nowait()
+                                if kind == "mark":
+                                    await echo_mark(value)
+                        elif event == "assistant_interrupted":
+                            heard = msg.get("heardText", "")
+                            logger.info(f"Caller barged in; Steve was heard saying: {heard!r}")
+                            mark_last_assistant_interrupted(heard)
                         elif event == "transcript":
                             transcript_ts = now_ms()
                             text = msg.get("text", "")
@@ -419,8 +454,11 @@ class SteveAssistantServer(AbstractAssistantServer):
                     if steve_closed.is_set() and audio_queue.empty():
                         return  # Steve hung up and its farewell has played out
                     try:
-                        mulaw, pcm, turn_start = await asyncio.wait_for(audio_queue.get(), timeout=0.5)
+                        kind, mulaw, pcm, turn_start = await asyncio.wait_for(audio_queue.get(), timeout=0.5)
                     except TimeoutError:
+                        continue
+                    if kind == "mark":
+                        await echo_mark(mulaw)  # playback reached it
                         continue
                     now = time.monotonic()
                     if record_t0 is None:
@@ -474,6 +512,11 @@ class SteveAssistantServer(AbstractAssistantServer):
             logger.error(f"Steve session error: {e}", exc_info=True)
         finally:
             flush_pending_text(now_ms())
+            # Keep both recording tracks the same length (the call's wall time).
+            if record_t0 is not None:
+                elapsed = time.monotonic() - record_t0
+                _pad_buffer_to_walltime(self.user_audio_buffer, elapsed, self._audio_sample_rate)
+                _pad_buffer_to_walltime(self.assistant_audio_buffer, elapsed, self._audio_sample_rate)
             with contextlib.suppress(Exception):
                 await steve.send(json.dumps({"event": "stop", "streamSid": steve_sid}))
             with contextlib.suppress(Exception):

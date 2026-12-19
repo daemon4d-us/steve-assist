@@ -95,9 +95,9 @@ impl DirectWsCaller {
         // The greeting is generated as soon as the start event is processed;
         // measure from now to its first audio frame.
         let started = Instant::now();
-        let audio = drain_response(&mut ws).await?;
+        let audio = drain_response(&mut ws, &stream_sid).await?;
         let greeting_latency_ms = started.elapsed().as_millis();
-        let _ = audio;
+        finish_playback(&mut ws, &stream_sid, &audio).await?;
 
         Ok(Self {
             ws,
@@ -154,7 +154,8 @@ impl Caller for DirectWsCaller {
             sleep(Duration::from_millis(20)).await;
         }
 
-        let bytes = drain_response(&mut self.ws).await?;
+        let bytes = drain_response(&mut self.ws, &self.stream_sid).await?;
+        finish_playback(&mut self.ws, &self.stream_sid, &bytes).await?;
 
         Ok(TurnOutcome {
             metrics: TurnMetrics {
@@ -182,6 +183,36 @@ impl Caller for DirectWsCaller {
 struct Response {
     first_audio_at: Option<Instant>,
     total_audio_bytes: usize,
+    /// Marks Steve sent after its audio; a phone echoes them once played.
+    marks: Vec<String>,
+}
+
+/// Behave like a phone: Steve sends a reply's audio in one burst, which a
+/// caller hears in real time. Wait until it would have finished playing, then
+/// echo Steve's marks, so Steve does not take the next line for a barge-in.
+async fn finish_playback(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    stream_sid: &str,
+    resp: &Response,
+) -> Result<(), BoxError> {
+    if let Some(first) = resp.first_audio_at {
+        let ends = first + Duration::from_millis((resp.total_audio_bytes / 8) as u64);
+        let now = Instant::now();
+        if ends > now {
+            sleep(ends - now).await;
+        }
+    }
+    for name in &resp.marks {
+        ws.send(Message::Text(
+            json!({"event": "mark", "streamSid": stream_sid, "mark": {"name": name}})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+    }
+    Ok(())
 }
 
 impl Response {
@@ -194,22 +225,34 @@ impl Response {
 
 /// Read server messages until Steve stops sending audio for `TURN_END_SILENCE`
 /// or the reply times out. `clear` events are acknowledged but carry no audio.
+/// Until the reply starts, keeps the line alive with 20 ms silence frames, as
+/// a phone line does: turn detection (Deepgram Flux) runs on the audio
+/// timeline and needs it to keep moving to see the caller has stopped.
 async fn drain_response(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
+    stream_sid: &str,
 ) -> Result<Response, BoxError> {
+    let silence = json!({
+        "event": "media",
+        "streamSid": stream_sid,
+        "media": { "payload": STANDARD.encode([ULAW_SILENCE; FRAME_BYTES]) }
+    })
+    .to_string();
     let deadline = Instant::now() + REPLY_TIMEOUT;
     let mut first_audio_at = None;
     let mut total_audio_bytes = 0usize;
     let mut got_any = false;
+    let mut marks = Vec::new();
 
     loop {
-        // After the first audio frame, stop once a silence gap opens.
+        // After the first audio frame, stop once a silence gap opens; before
+        // it, wake every 20 ms to send a silence frame.
         let gap = if got_any {
             TURN_END_SILENCE
         } else {
-            REPLY_TIMEOUT
+            Duration::from_millis(20)
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         let wait = gap.min(remaining);
@@ -230,6 +273,11 @@ async fn drain_response(
                             got_any = true;
                         }
                     }
+                    Some("mark") => {
+                        if let Some(n) = v.pointer("/mark/name").and_then(|n| n.as_str()) {
+                            marks.push(n.to_string());
+                        }
+                    }
                     // "clear" precedes each response; not audio.
                     _ => {}
                 }
@@ -237,13 +285,17 @@ async fn drain_response(
             Ok(Some(Ok(_))) => {} // non-text frame, ignore
             Ok(Some(Err(e))) => return Err(e.into()),
             Ok(None) => break, // socket closed
-            Err(_) => break,   // silence gap or timeout: turn over
+            Err(_) if !got_any => {
+                ws.send(Message::Text(silence.clone().into())).await?;
+            }
+            Err(_) => break, // silence gap after the reply: turn over
         }
     }
 
     Ok(Response {
         first_audio_at,
         total_audio_bytes,
+        marks,
     })
 }
 
