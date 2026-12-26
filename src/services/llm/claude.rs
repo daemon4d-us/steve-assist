@@ -35,6 +35,18 @@ struct Request<'a> {
     messages: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<&'a [Tool]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Value>,
+}
+
+/// Reasoning setting for a model, if it needs one. Claude Sonnet 5.5 reasons by
+/// default, and the reasoning comes out of `max_tokens`: with the short budget
+/// of a spoken reply nothing is left for the reply itself. `between_tools` is
+/// that model's way of answering without reasoning first; other models reject it.
+fn thinking_for(model: &str) -> Option<Value> {
+    model
+        .starts_with("claude-sonnet-5-5")
+        .then(|| json!({ "type": "between_tools" }))
 }
 
 /// Translate neutral history into Anthropic content blocks.
@@ -99,6 +111,7 @@ impl LlmProvider for ClaudeProvider {
             } else {
                 Some(req.tools)
             },
+            thinking: thinking_for(model),
         };
 
         let response = self

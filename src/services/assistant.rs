@@ -13,6 +13,11 @@ use crate::services::llm::{Completion, CompletionRequest, LlmError, LlmProvider,
 /// tool. In ISO format: ...") and the caller hears all of it.
 const SPOKEN_ONLY_PROMPT: &str = " Everything you write is spoken aloud to the caller, so write only what you would say to them: never narrate your reasoning, your plan, date arithmetic, tool names or timestamps. When you need a tool, call it right away in the same turn instead of announcing or describing it.";
 
+/// Two places where the model is confidently wrong on calls: it "repairs"
+/// codes the caller spelled out, and it rules options in or out against a
+/// budget without checking each one. See `services/spelling.rs` for the note.
+const ACCURACY_PROMPT: &str = " When a caller spells out a code, reference number or name, use exactly the characters they said: a number word is a digit (\"six\" is 6, never the letter S) and \"V as in Victor\" is V. A note such as [spelled out: 6VORJU] after the caller's words is added automatically and holds those characters: pass them to tools unchanged and never swap in a similar-looking character. If a lookup fails, read the characters back to the caller and ask which one is wrong before trying anything else. When the caller gives a limit such as a budget or a latest time, check every option a tool returned against it, the cheapest first, working out each total as the price difference plus any fees, and offer every option that fits. Only say that nothing fits after each option has failed the check.";
+
 /// Appended to the system prompt when a reply ran into `max_tokens` without
 /// reaching a tool call, for the single retry of that turn.
 pub const NO_NARRATION_RETRY: &str = "\n\nIMPORTANT: your previous attempt at this reply was discarded because it narrated your reasoning and ran too long. Do not explain your steps. Either call the tool you need now with no accompanying text, or answer the caller in one or two short sentences.";
@@ -73,6 +78,7 @@ fn prompt_preamble(profile: &AgentProfile) -> String {
     prompt.push_str(&current_time_line(profile, Utc::now()));
     prompt.push_str(END_CALL_PROMPT);
     prompt.push_str(SPOKEN_ONLY_PROMPT);
+    prompt.push_str(ACCURACY_PROMPT);
     prompt.push('\n');
     prompt
 }
@@ -135,6 +141,7 @@ pub fn build_eval_prompt(instructions: &str, current_date_time: &str) -> String 
     ));
     prompt.push_str(END_CALL_PROMPT);
     prompt.push_str(SPOKEN_ONLY_PROMPT);
+    prompt.push_str(ACCURACY_PROMPT);
     prompt.push('\n');
     prompt
 }

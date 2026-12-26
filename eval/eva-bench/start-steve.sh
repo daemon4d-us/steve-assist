@@ -13,5 +13,8 @@ esac
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO"
 grep -q '^DEEPGRAM_API_KEY=.\+' .env 2>/dev/null || echo "warning: DEEPGRAM_API_KEY not set in .env; Steve will fall back to Google STT"
-LLM_PROVIDER="$PROVIDER" SERVER_PORT="$PORT" RUST_LOG="${RUST_LOG:-info}" \
+# The benchmark server shares Firestore with production, so it must not run
+# the assignment scheduler (it would place the same outbound calls).
+LLM_PROVIDER="$PROVIDER" SERVER_PORT="$PORT" RUST_LOG="${RUST_LOG:-info}" SCHEDULER=off \
+  TWILIO_PHONE_NUMBER="${TWILIO_PHONE_NUMBER:-+10000000000}" \
   exec cargo run --release --bin steve-assist

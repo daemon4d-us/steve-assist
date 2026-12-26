@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chief Pickup Officer | The AI voice agent that answers your business phone</title>
+<meta name="description" content="Chief Pickup Officer is an AI voice agent that answers your business phone, books meetings into your calendar, remembers returning callers and makes calls for you.">
+<link rel="canonical" href="https://pickupofficer.ai/">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#14213d">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://pickupofficer.ai/">
+<meta property="og:site_name" content="Chief Pickup Officer">
+<meta property="og:title" content="Chief Pickup Officer: every call answered">
+<meta property="og:description" content="An AI voice agent that answers your business phone, books the meeting and remembers the caller next time.">
+<meta property="og:image" content="https://pickupofficer.ai/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+  :root {
+    --ink: #14213d;
+    --ink-soft: #4a5673;
+    --paper: #f7f4ee;
+    --card: #ffffff;
+    --line: #e3ddd0;
+    --gold: #fca311;
+    --gold-deep: #b86e00;
+    --agent: #eef2fb;
+    --caller: #fff4dd;
+    --radius: 18px;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #f1ede4;
+      --ink-soft: #b3b9c9;
+      --paper: #0e1629;
+      --card: #172241;
+      --line: #2a375c;
+      --gold-deep: #fca311;
+      --agent: #1e2c52;
+      --caller: #3a2f17;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 17px/1.6 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+
+  header.top { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; }
+  .brand { display: flex; align-items: center; gap: 12px; text-decoration: none; font-weight: 700; letter-spacing: 0.01em; }
+  .brand svg { width: 36px; height: 36px; flex: none; }
+  nav.links { display: flex; align-items: center; gap: 22px; font-size: 15px; }
+  nav.links a { text-decoration: none; color: var(--ink-soft); }
+  nav.links a:hover { color: var(--ink); }
+  nav.links a.btn { color: #14213d; }
+
+  .btn {
+    display: inline-block; text-decoration: none; font-weight: 650;
+    padding: 12px 22px; border-radius: 999px;
+    background: var(--gold); color: #14213d; border: 2px solid var(--gold);
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
+  }
+  .btn:hover { transform: translateY(-1px); box-shadow: 0 6px 18px rgba(252, 163, 17, 0.35); }
+  .btn.ghost { background: transparent; color: var(--ink); border-color: var(--line); }
+  .btn.ghost:hover { box-shadow: none; border-color: var(--ink-soft); }
+  .btn.small { padding: 8px 16px; font-size: 15px; }
+
+  .hero { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 56px; align-items: center; padding: 48px 0 80px; }
+  .eyebrow { display: inline-block; font-size: 13px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--gold-deep); margin-bottom: 18px; }
+  h1 { font: 700 clamp(2.4rem, 5.2vw, 3.9rem)/1.08 var(--serif); margin: 0 0 22px; letter-spacing: -0.015em; }
+  h1 em { font-style: normal; background: linear-gradient(transparent 62%, rgba(252, 163, 17, 0.55) 62%); }
+  .lede { font-size: 1.2rem; color: var(--ink-soft); max-width: 34em; margin: 0 0 30px; }
+  .cta-row { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+  .fine { font-size: 14px; color: var(--ink-soft); margin-top: 16px; }
+
+  .call {
+    background: var(--card); border: 1px solid var(--line); border-radius: 26px;
+    padding: 22px; box-shadow: 0 24px 60px rgba(20, 33, 61, 0.12);
+  }
+  .call-head { display: flex; align-items: center; gap: 12px; padding-bottom: 16px; border-bottom: 1px solid var(--line); margin-bottom: 16px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #2fbf71; box-shadow: 0 0 0 0 rgba(47, 191, 113, 0.6); animation: pulse 1.8s infinite; flex: none; }
+  @keyframes pulse { 70% { box-shadow: 0 0 0 10px rgba(47, 191, 113, 0); } 100% { box-shadow: 0 0 0 0 rgba(47, 191, 113, 0); } }
+  @media (prefers-reduced-motion: reduce) { .dot { animation: none; } html { scroll-behavior: auto; } }
+  .call-head strong { display: block; font-size: 15px; }
+  .call-head span { font-size: 13px; color: var(--ink-soft); }
+  .line { max-width: 88%; padding: 10px 14px; border-radius: 16px; margin: 0 0 10px; font-size: 15.5px; line-height: 1.45; }
+  .line small { display: block; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; opacity: 0.65; margin-bottom: 2px; }
+  .line.agent { background: var(--agent); border-bottom-left-radius: 4px; }
+  .line.caller { background: var(--caller); margin-left: auto; border-bottom-right-radius: 4px; }
+  .call-foot { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-soft); padding-top: 12px; border-top: 1px solid var(--line); margin-top: 16px; }
+  .call-foot svg { width: 16px; height: 16px; flex: none; }
+  .sample-note { font-size: 12.5px; color: var(--ink-soft); text-align: center; margin: 12px 0 0; }
+
+  section { padding: 72px 0; border-top: 1px solid var(--line); }
+  h2 { font: 700 clamp(1.7rem, 3.2vw, 2.3rem)/1.15 var(--serif); margin: 0 0 12px; letter-spacing: -0.01em; }
+  .section-lede { color: var(--ink-soft); max-width: 40em; margin: 0 0 40px; font-size: 1.08rem; }
+
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+  .feature { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 26px; }
+  .feature .icon { width: 44px; height: 44px; border-radius: 12px; background: rgba(252, 163, 17, 0.18); display: grid; place-items: center; margin-bottom: 16px; }
+  .feature .icon svg { width: 22px; height: 22px; stroke: var(--gold-deep); fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .feature h3 { margin: 0 0 8px; font-size: 1.1rem; }
+  .feature p { margin: 0; color: var(--ink-soft); font-size: 15.5px; }
+
+  .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; counter-reset: step; list-style: none; padding: 0; margin: 0; }
+  .steps li { counter-increment: step; position: relative; padding-top: 58px; }
+  .steps li::before {
+    content: counter(step); position: absolute; top: 0; left: 0;
+    width: 42px; height: 42px; border-radius: 50%; background: var(--ink); color: var(--paper);
+    display: grid; place-items: center; font: 700 1.1rem var(--serif);
+  }
+  .steps h3 { margin: 0 0 8px; font-size: 1.1rem; }
+  .steps p { margin: 0; color: var(--ink-soft); font-size: 15.5px; }
+
+  .proof { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; align-items: center; }
+  .proof ul { margin: 0; padding: 0; list-style: none; }
+  .proof li { padding: 14px 0 14px 34px; border-bottom: 1px solid var(--line); position: relative; color: var(--ink-soft); font-size: 15.5px; }
+  .proof li:last-child { border-bottom: 0; }
+  .proof li strong { color: var(--ink); }
+  .proof li::before { content: ""; position: absolute; left: 4px; top: 21px; width: 14px; height: 8px; border-left: 3px solid var(--gold-deep); border-bottom: 3px solid var(--gold-deep); transform: rotate(-45deg); }
+  .textlink { font-weight: 650; text-decoration-color: var(--gold); text-decoration-thickness: 2px; text-underline-offset: 4px; }
+
+  .closing { text-align: center; }
+  .closing .panel { background: #14213d; color: #f7f4ee; border-radius: 28px; padding: 64px 28px; }
+  .closing h2 { color: #f7f4ee; }
+  .closing p { color: #c3cadb; max-width: 34em; margin: 0 auto 28px; }
+
+  footer { padding: 36px 0 48px; font-size: 14px; color: var(--ink-soft); display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; }
+  footer a { color: var(--ink-soft); }
+  footer a:hover { color: var(--ink); }
+
+  @media (max-width: 880px) {
+    .hero { grid-template-columns: 1fr; gap: 40px; padding: 24px 0 56px; }
+    .grid, .steps { grid-template-columns: 1fr; }
+    .proof { grid-template-columns: 1fr; gap: 28px; }
+    nav.links a:not(.btn) { display: none; }
+    section { padding: 56px 0; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <a class="brand" href="/" aria-label="Chief Pickup Officer home">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#14213d"/><path d="M32 9l19 7v14c0 12-8 21-19 25-11-4-19-13-19-25V16z" fill="#fca311"/><path d="M26.2 22.5c.9-.9 2.3-.8 3 .2l2.300 3.200c.6.800.5 1.900-.2 2.600l-1.500 1.500c1.300 2.500 3.300 4.500 5.800 5.800l1.500-1.500c.7-.7 1.800-.8 2.600-.2l3.200 2.300c1 .7 1.100 2.100.2 3l-1.700 1.700c-1.200 1.200-3 1.600-4.600 1-6.300-2.300-11.300-7.300-13.600-13.600-.6-1.600-.2-3.400 1-4.600z" fill="#14213d"/></svg>
+      <span>Chief Pickup Officer</span>
+    </a>
+    <nav class="links" aria-label="Main">
+      <a href="#what">What it does</a>
+      <a href="#how">How it works</a>
+      <a href="#tested">How we test it</a>
+      <a class="btn small" href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Request access</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div>
+        <span class="eyebrow">AI voice agent for your business phone</span>
+        <h1>Every call <em>answered</em>. Meet your Chief Pickup Officer.</h1>
+        <p class="lede">It picks up your business line, talks with the caller like a person would, books the meeting and remembers them the next time they call.</p>
+        <div class="cta-row">
+          <a class="btn" href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Request early access</a>
+          <a class="btn ghost" href="#what">See what it does</a>
+        </div>
+        <p class="fine">Now in early access. We set up each business by hand.</p>
+      </div>
+
+      <div>
+        <div class="call" role="img" aria-label="Example phone call: the agent answers, hears about a leaking water heater and books a visit for 9:30 the next morning.">
+          <div class="call-head">
+            <span class="dot"></span>
+            <div><strong>Incoming call, answered</strong><span>Northside Plumbing, 7:42 PM</span></div>
+          </div>
+          <p class="line agent"><small>Pickup Officer</small>Northside Plumbing, this is Riley. How can I help?</p>
+          <p class="line caller"><small>Caller</small>Hi, my water heater is leaking. Can someone come tomorrow morning?</p>
+          <p class="line agent"><small>Pickup Officer</small>Sorry about the leak. I have 9:30 tomorrow open. Shall I book it?</p>
+          <p class="line caller"><small>Caller</small>Yes, please.</p>
+          <p class="line agent"><small>Pickup Officer</small>Done, 9:30 tomorrow. What name should I put on the booking?</p>
+          <div class="call-foot">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18M9 16l2 2 4-4"/></svg>
+            Added to the calendar while the caller was still on the line
+          </div>
+        </div>
+        <p class="sample-note">Example call, for illustration.</p>
+      </div>
+    </div>
+
+    <section id="what">
+      <h2>What it does on the phone</h2>
+      <p class="section-lede">One agent for the calls you miss, the calls you'd rather not take, and the calls you need to make.</p>
+      <div class="grid">
+        <div class="feature">
+          <div class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 16.9v3a2 2 0 0 1-2.200 2 19.800 19.800 0 0 1-8.600-3.100 19.500 19.500 0 0 1-6-6A19.800 19.800 0 0 1 2.100 4.200 2 2 0 0 1 4.100 2h3a2 2 0 0 1 2 1.700c.1 1 .4 1.900.7 2.800a2 2 0 0 1-.5 2.100L8.100 9.900a16 16 0 0 0 6 6l1.300-1.300a2 2 0 0 1 2.100-.4c.9.3 1.800.6 2.800.7a2 2 0 0 1 1.700 2z"/></svg></div>
+          <h3>Answers every call</h3>
+          <p>Day, night and weekends, even when two people call at the same moment. No phone menu to get through first.</p>
+        </div>
+        <div class="feature">
+          <div class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></svg></div>
+          <h3>Knows when to talk</h3>
+          <p>It waits until the caller has finished the thought, not just paused, and stops talking the moment they cut in.</p>
+        </div>
+        <div class="feature">
+          <div class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18M9 16l2 2 4-4"/></svg></div>
+          <h3>Books the meeting</h3>
+          <p>It checks your Google Calendar for a free slot and books it during the call, so nobody has to phone back.</p>
+        </div>
+        <div class="feature">
+          <div class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></div>
+          <h3>Remembers your callers</h3>
+          <p>Returning callers are greeted by name, and what they told it last time is still there this time.</p>
+        </div>
+        <div class="feature">
+          <div class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M21 3l-8 8"/><path d="M22 16.900v3a2 2 0 0 1-2.200 2A19.800 19.800 0 0 1 2.100 4.200 2 2 0 0 1 4.100 2h3a2 2 0 0 1 2 1.700c.1 1 .4 1.900.7 2.800a2 2 0 0 1-.5 2.100L8.100 9.900a16 16 0 0 0 6 6l1.300-1.300a2 2 0 0 1 2.100-.4c.9.3 1.800.6 2.800.7a2 2 0 0 1 1.700 2z"/></svg></div>
+          <h3>Makes calls for you</h3>
+          <p>Give it a number and an objective. It places the call, has the conversation and leaves you a summary.</p>
+        </div>
+        <div class="feature">
+          <div class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg></div>
+          <h3>Sounds like your business</h3>
+          <p>You choose its name, its voice and how it handles calls. Changes apply from the very next call.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="how">
+      <h2>How it works</h2>
+      <p class="section-lede">From first conversation to first answered call, without changing how your customers reach you.</p>
+      <ol class="steps">
+        <li>
+          <h3>We give it a phone number</h3>
+          <p>Your Pickup Officer gets its own business number. Publish it, or forward your existing line to it.</p>
+        </li>
+        <li>
+          <h3>You tell it how to answer</h3>
+          <p>Set its name, voice and instructions in the dashboard, and connect the calendar it may book into.</p>
+        </li>
+        <li>
+          <h3>It takes the calls</h3>
+          <p>Every conversation is saved with a transcript and a summary, so you can see who called and what was agreed.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section id="tested">
+      <div class="proof">
+        <div>
+          <h2>Tested the way callers test it</h2>
+          <p class="section-lede" style="margin-bottom:22px">A good demo call proves little. We run the agent through EVA, the open-source voice agent benchmark from ServiceNow, where a simulated caller with a real voice phones in with a task to get done.</p>
+          <a class="textlink" href="https://blog.creativecaptains.com/voice-agent-benchmark/">Read how the benchmark works</a>
+        </div>
+        <ul>
+          <li><strong>Did the task get done?</strong> The booking system is compared with the expected result after the call.</li>
+          <li><strong>Was everything it said true?</strong> A judge checks each statement against what the tools returned.</li>
+          <li><strong>Did it take turns well?</strong> Timing is measured from the audio: early, late, or talking over the caller.</li>
+          <li><strong>Was it pleasant to talk to?</strong> Replies are scored for being short and moving the call forward.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="closing" style="border-top:0; padding-top:24px">
+      <div class="panel">
+        <h2>Put a Chief Pickup Officer on your line</h2>
+        <p>Tell us about your business and how your phone is answered today. We'll set up a number you can call and try.</p>
+        <a class="btn" href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Request early access</a>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span>© 2026 Creative Captains. Chief Pickup Officer is a Creative Captains product.</span>
+    <span><a href="https://blog.creativecaptains.com/">Blog</a> · <a href="https://creativecaptains.com/">Creative Captains</a> · <a href="mailto:hello@creativecaptains.com">hello@creativecaptains.com</a></span>
+  </footer>
+
+</div>
+<!-- LinkedIn Insight Tag -->
+<script type="text/javascript">
+_linkedin_partner_id = "10636596";
+window._linkedin_data_partner_ids = window._linkedin_data_partner_ids || [];
+window._linkedin_data_partner_ids.push(_linkedin_partner_id);
+</script><script type="text/javascript">
+(function(l) {
+if (!l){window.lintrk = function(a,b){window.lintrk.q.push([a,b])};
+window.lintrk.q=[]}
+var s = document.getElementsByTagName("script")[0];
+var b = document.createElement("script");
+b.type = "text/javascript";b.async = true;
+b.src = "https://snap.licdn.com/li.lms-analytics/insight.min.js";
+s.parentNode.insertBefore(b, s);})(window.lintrk);
+</script>
+<noscript>
+<img height="1" width="1" style="display:none;" alt="" src="https://px.ads.linkedin.com/collect/?pid=10636596&fmt=gif" />
+</noscript>
+</body>
+</html>

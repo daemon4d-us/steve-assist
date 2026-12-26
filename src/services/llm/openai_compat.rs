@@ -51,9 +51,16 @@ impl OpenAiCompatProvider {
 
     fn build_body(&self, req: &CompletionRequest<'_>) -> Value {
         let model = super::resolve_model(req.model, &self.default_model);
+        // With reasoning on, the reasoning tokens come out of the same budget
+        // as the reply, so the reply's own budget needs room on top of them.
+        let max_tokens = if self.thinking {
+            req.max_tokens + thinking_tokens()
+        } else {
+            req.max_tokens
+        };
         let mut body = json!({
             "model": model,
-            "max_tokens": req.max_tokens,
+            "max_tokens": max_tokens,
             "messages": to_wire(req.system, req.messages),
         });
         if !req.tools.is_empty() {
@@ -65,6 +72,15 @@ impl OpenAiCompatProvider {
         }
         body
     }
+}
+
+/// Extra `max_tokens` for the model's reasoning when it is switched on
+/// (`LLM_THINKING_TOKENS`, default 1500).
+fn thinking_tokens() -> u32 {
+    std::env::var("LLM_THINKING_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(1500)
 }
 
 /// Translate neutral history into OpenAI chat messages, with the system prompt first.

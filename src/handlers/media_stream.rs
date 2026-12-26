@@ -1129,6 +1129,9 @@ impl CallCtx {
 /// caller's (their previous words were never answered), the two are joined
 /// into one turn.
 async fn push_user_text(conversation: &Mutex<Vec<llm::Message>>, text: &str) {
+    // The model sees spelled-out codes with their characters worked out; the
+    // stored transcript keeps the caller's words as recognized.
+    let text = &crate::services::spelling::annotate(text);
     let mut conv = conversation.lock().await;
     if let Some(llm::Message::User(prev)) = conv.last_mut() {
         prev.push(' ');

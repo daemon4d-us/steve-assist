@@ -19,11 +19,17 @@ async fn main() {
     let state = Arc::new(AppState::new().await);
     let port = state.server_port;
 
-    // Spawn background scheduler for outbound call assignments
-    let scheduler_state = state.clone();
-    tokio::spawn(async move {
-        services::scheduler::run(scheduler_state).await;
-    });
+    // Spawn background scheduler for outbound call assignments. A second
+    // instance on the same Firestore (a local benchmark server) must not run
+    // it, or both would dial the same assignments: SCHEDULER=off skips it.
+    if std::env::var("SCHEDULER").is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
+        tracing::info!("Assignment scheduler disabled (SCHEDULER=off)");
+    } else {
+        let scheduler_state = state.clone();
+        tokio::spawn(async move {
+            services::scheduler::run(scheduler_state).await;
+        });
+    }
 
     // Browser origin of the dashboard frontend; each deployment (Cloud Run, Nebius VM)
     // serves its dashboard from a different host.

@@ -35,3 +35,7 @@ e2e-report/
 # EVA-Bench harness (eval/eva-bench)
 eval/eva-bench/eva/
 eval/eva-bench/eva.env
+
+# Landing page (Firebase Hosting)
+!landing/firebase.json
+landing/.firebase/

@@ -12,6 +12,7 @@ pub mod google_stt;
 pub mod llm;
 pub mod scheduler;
 pub mod speech;
+pub mod spelling;
 pub mod stripe;
 pub mod tokens;
 pub mod turn_taking;
