@@ -16,6 +16,10 @@
 //!   `assistant_text` events, so the harness gets exact text;
 //! - writes nothing to Firestore and meters no call minutes.
 //!
+//! The public demo on the landing page (`services/demo.rs`) is a variant: the
+//! scenario is one of the server's own and its tools are answered in-process,
+//! so nothing about the call is under the browser's control.
+//!
 //! Twilio streams can never enter this mode: a stream that carries a Twilio
 //! `streamToken` ignores the `eval` parameter (see [`allowed`]).
 
@@ -30,6 +34,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, oneshot};
 
+use crate::services::demo::DemoCall;
 use crate::services::llm;
 
 /// The custom parameter that carries the scenario.
@@ -125,6 +130,9 @@ pub fn from_params(params: &HashMap<String, String>) -> Result<Option<EvalSessio
 /// answer from the harness.
 pub struct EvalBridge {
     pub session: EvalSession,
+    /// Set for a public demo call (`services/demo.rs`): the scenario is the
+    /// server's own and its tools run here instead of at a harness.
+    pub demo: Option<Arc<DemoCall>>,
     pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
 }
 
@@ -132,6 +140,16 @@ impl EvalBridge {
     pub fn new(session: EvalSession) -> Self {
         Self {
             session,
+            demo: None,
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The bridge of a demo call in `call`'s role.
+    pub fn for_demo(call: Arc<DemoCall>) -> Self {
+        Self {
+            session: call.role.session(),
+            demo: Some(call),
             pending: Mutex::new(HashMap::new()),
         }
     }
@@ -157,6 +175,18 @@ impl EvalBridge {
     /// Ask the harness to execute a tool and wait for its result. A timeout
     /// or a dropped connection becomes an error result the model can read.
     pub async fn call_tool(&self, sink: &WsSink, stream_sid: &str, call: &llm::ToolCall) -> Value {
+        // A demo call's tools are canned and run here. The page only learns
+        // that one is running, to show it.
+        if let Some(demo) = &self.demo {
+            Self::emit(
+                sink,
+                stream_sid,
+                "tool_activity",
+                json!({ "name": call.name }),
+            )
+            .await;
+            return demo.run_tool(&call.name, &call.input);
+        }
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(call.id.clone(), tx);
         Self::emit(

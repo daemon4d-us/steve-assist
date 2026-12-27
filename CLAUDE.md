@@ -30,6 +30,7 @@ For local dev, use `ngrok http 8080` and set the Twilio webhook to `https://<ngr
 Caller → Twilio (PSTN) → Axum Server (Rust/Tokio)
                               ├── POST /incoming-call → routes the dialed number to an organization,
                               │                         TwiML <Connect><Stream> + caller phone + signed stream token
+                              ├── POST /demo/session → landing-page demo: limits by address, signed demo token
                               └── WS /media-stream → verifies the token, then bidirectional audio
                                     ├── Deepgram Flux STT (turn events, μ-law 8kHz); Nova or GCP STT as fallbacks
                                     ├── Firestore (caller lookup, session/message persistence, memories)
@@ -84,6 +85,16 @@ Rules in `services/turn_taking.rs` (`decide`, a pure function with unit tests); 
 
 `services/eval_mode.rs`: a stream authorized by an organization API token (never a Twilio `streamToken`) may carry an `eval` custom parameter (JSON: `systemPrompt`, `currentDateTime`, `tools`, optional `greeting` and `model`). Steve then builds its prompt with `assistant::build_eval_prompt`, offers the scenario's tools plus `end_call`, sends each tool call to the client as a `tool_call` event and waits for its `tool_result`, reports `transcript` and `assistant_text` events, and writes nothing to Firestore (no metering, summary or memories). The EVA-Bench harness in `eval/eva-bench/` uses it; `steve-eval-token` issues its API token.
 
+## Public Demo (landing page)
+
+Visitors of the landing page (`landing/public/index.html`, Firebase Hosting, `pickupofficer.ai`) can talk to the agent from the browser without an account. Off unless `DEMO_ORIGINS` lists the pages allowed to use it.
+
+- `POST /demo/session {role}` (`handlers/demo.rs`) is the only public endpoint that leads to a conversation. It returns a `Claims::Demo` token (60 s, one stream) that the page sends as the `demoToken` custom parameter of `/media-stream`. The page speaks the same protocol as Twilio: μ-law 8 kHz in JSON frames, `clear`, `mark`.
+- A demo call is an evaluation-mode call whose scenario the server picks (`services/demo.rs`): three roles (`dental`, `plumbing`, `restaurant`), each with its own prompt, fixed greeting and two canned tools answered in-process (`DemoCall::run_tool`). **Nothing in a demo call may come from the browser** except the role id and audio; never let a demo stream supply a prompt, tools, a model or a call sid. It has no organization (the `OrgDb` it carries is a placeholder, `_demo`), touches no Firestore and is not metered.
+- **Limits** (`DemoGuard`, all `DEMO_*` variables, see `.env.example`): 180 s per call, enforced server-side with a spoken goodbye; 3 calls an hour, 6 calls and 600 s a day per address (IPv6 by /64); 4 calls at once; 7200 s a day for all visitors together; inbound audio held to real time. Refusals are 429 (`rate_limited`) or 503 (`busy`, `budget_spent`) with a message the page shows. The limits are in memory: per process, reset on restart.
+- The visitor's address is the entry `DEMO_PROXY_HOPS` from the end of `X-Forwarded-For` (1 = the edge Caddy); anything further left is client-supplied and ignored. Both the session request and the WebSocket must carry an allowed `Origin`.
+- The route has its own CORS layer for `DEMO_ORIGINS`; the dashboard's CORS layer does not cover it.
+
 ## Firestore Data Model
 
 Platform collections:
@@ -134,6 +145,7 @@ All audio is **μ-law (PCMU), 8000 Hz, mono**, transported as base64-encoded chu
 ## Key Design Decisions
 
 - All Firestore writes are fire-and-forget (`tokio::spawn`) — DB failures never block the call
+- A turn the model cannot answer (provider error or empty reply) is never silence: `apologize_for_failure` in `media_stream.rs` asks the caller to repeat, and after two failed turns in a row says so and ends the call
 - ElevenLabs `eleven_turbo_v2` model for lowest TTS latency
 - Dynamic system prompt composed from: base persona + caller identity layer + memory layer
 - End-of-call processing spawns background tasks for summary generation and memory extraction

@@ -130,6 +130,34 @@
   .proof li::before { content: ""; position: absolute; left: 4px; top: 21px; width: 14px; height: 8px; border-left: 3px solid var(--gold-deep); border-bottom: 3px solid var(--gold-deep); transform: rotate(-45deg); }
   .textlink { font-weight: 650; text-decoration-color: var(--gold); text-decoration-thickness: 2px; text-underline-offset: 4px; }
 
+  [hidden] { display: none !important; }
+  .try { display: grid; grid-template-columns: 0.85fr 1.15fr; gap: 28px; align-items: start; }
+  .roles { display: grid; gap: 14px; }
+  .role {
+    font: inherit; color: inherit; text-align: left; cursor: pointer; width: 100%;
+    background: var(--card); border: 2px solid var(--line); border-radius: var(--radius); padding: 18px 20px;
+    transition: border-color 0.12s ease;
+  }
+  .role:hover { border-color: var(--ink-soft); }
+  .role[aria-checked="true"] { border-color: var(--gold); box-shadow: 0 6px 18px rgba(252, 163, 17, 0.18); }
+  .role:disabled { cursor: default; opacity: 0.6; }
+  .role strong { display: block; font-size: 1.05rem; }
+  .role span { display: block; font-size: 14px; color: var(--ink-soft); margin: 2px 0 8px; }
+  .role em { display: block; font-style: normal; font-size: 14.5px; color: var(--ink-soft); }
+  .role em::before { content: "Try: "; font-weight: 700; color: var(--gold-deep); }
+  .demo .dot.idle { background: var(--line); animation: none; box-shadow: none; }
+  .demo .call-head > div { flex: 1; }
+  .demo-timer { font-variant-numeric: tabular-nums; font-size: 14px; color: var(--ink-soft); }
+  .demo-log { min-height: 250px; max-height: 380px; overflow-y: auto; padding-right: 4px; }
+  .demo-hint { color: var(--ink-soft); font-size: 15.5px; margin: 0; padding: 28px 8px; text-align: center; }
+  .demo-activity { font-size: 13.5px; color: var(--ink-soft); margin: 0 0 10px; font-style: italic; }
+  .demo-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding-top: 16px; border-top: 1px solid var(--line); margin-top: 16px; }
+  .demo-actions button { font: inherit; font-weight: 650; cursor: pointer; }
+  .demo-actions button:disabled { opacity: 0.6; cursor: default; transform: none; box-shadow: none; }
+  .demo-error { color: #c0392b; font-size: 15px; margin: 12px 0 0; }
+  @media (prefers-color-scheme: dark) { .demo-error { color: #ff8f80; } }
+  .demo-note { font-size: 12.5px; color: var(--ink-soft); margin: 12px 0 0; }
+
   .closing { text-align: center; }
   .closing .panel { background: #14213d; color: #f7f4ee; border-radius: 28px; padding: 64px 28px; }
   .closing h2 { color: #f7f4ee; }
@@ -143,6 +171,7 @@
     .hero { grid-template-columns: 1fr; gap: 40px; padding: 24px 0 56px; }
     .grid, .steps { grid-template-columns: 1fr; }
     .proof { grid-template-columns: 1fr; gap: 28px; }
+    .try { grid-template-columns: 1fr; }
     nav.links a:not(.btn) { display: none; }
     section { padding: 56px 0; }
   }
@@ -157,6 +186,7 @@
       <span>Chief Pickup Officer</span>
     </a>
     <nav class="links" aria-label="Main">
+      <a href="#try">Try it</a>
       <a href="#what">What it does</a>
       <a href="#how">How it works</a>
       <a href="#tested">How we test it</a>
@@ -171,10 +201,10 @@
         <h1>Every call <em>answered</em>. Meet your Chief Pickup Officer.</h1>
         <p class="lede">It picks up your business line, talks with the caller like a person would, books the meeting and remembers them the next time they call.</p>
         <div class="cta-row">
-          <a class="btn" href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Request early access</a>
-          <a class="btn ghost" href="#what">See what it does</a>
+          <a class="btn" href="#try">Talk to it now</a>
+          <a class="btn ghost" href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Request early access</a>
         </div>
-        <p class="fine">Now in early access. We set up each business by hand.</p>
+        <p class="fine">Try a call from your browser, no sign-up. Now in early access: we set up each business by hand.</p>
       </div>
 
       <div>
@@ -196,6 +226,49 @@
         <p class="sample-note">Example call, for illustration.</p>
       </div>
     </div>
+
+    <section id="try">
+      <h2>Talk to it now</h2>
+      <p class="section-lede">Pick a business and have a real conversation, right here in your browser. No sign-up. Each call can last up to three minutes.</p>
+      <div class="try">
+        <div class="roles" role="radiogroup" aria-label="Choose a business to call">
+          <button type="button" class="role" role="radio" aria-checked="true" data-role="dental">
+            <strong>Brightside Dental</strong>
+            <span>Front desk: books appointments, answers questions</span>
+            <em>"I'd like a cleaning sometime next week."</em>
+          </button>
+          <button type="button" class="role" role="radio" aria-checked="false" data-role="plumbing">
+            <strong>Northside Plumbing</strong>
+            <span>Dispatch: finds out what's wrong, books a visit</span>
+            <em>"My water heater is leaking."</em>
+          </button>
+          <button type="button" class="role" role="radio" aria-checked="false" data-role="restaurant">
+            <strong>Olive &amp; Ember</strong>
+            <span>Host: takes dinner reservations</span>
+            <em>"A table for four on Friday at seven."</em>
+          </button>
+        </div>
+        <div>
+          <div class="call demo">
+            <div class="call-head">
+              <span class="dot idle" id="demo-dot"></span>
+              <div><strong id="demo-title">Brightside Dental</strong><span id="demo-status">Ready when you are</span></div>
+              <span class="demo-timer" id="demo-timer" aria-label="Time left"></span>
+            </div>
+            <div class="demo-log" id="demo-log" aria-live="polite">
+              <p class="demo-hint">Press <strong>Start the call</strong>, allow the microphone, and talk the way you would on the phone. You can interrupt it.</p>
+            </div>
+            <div class="demo-actions">
+              <button type="button" class="btn" id="demo-start">Start the call</button>
+              <button type="button" class="btn ghost" id="demo-end" hidden>End call</button>
+              <a class="textlink" id="demo-cta" hidden href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Get this on your own line</a>
+            </div>
+            <p class="demo-error" id="demo-error" role="alert" hidden></p>
+          </div>
+          <p class="demo-note">These businesses are made up, and so are their calendars. The call uses your microphone; headphones work best. We don't record the audio. The text of the conversation may be logged to improve the service.</p>
+        </div>
+      </div>
+    </section>
 
     <section id="what">
       <h2>What it does on the phone</h2>
@@ -284,6 +357,263 @@
   </footer>
 
 </div>
+<script>
+// Demo call: the browser speaks the same media-stream protocol a phone call
+// does (8 kHz mu-law in JSON frames), with a token from POST /demo/session.
+(function () {
+  var local = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+  var API = local ? "http://localhost:8080" : "https://steve-nb.creativecaptains.com";
+  var TITLES = { dental: "Brightside Dental", plumbing: "Northside Plumbing", restaurant: "Olive & Ember" };
+  var ACTIVITY = {
+    check_availability: "Checking the schedule…", check_visit_windows: "Checking the schedule…",
+    check_table: "Checking the tables…", book_appointment: "Saving the booking…",
+    book_visit: "Saving the booking…", reserve_table: "Saving the reservation…"
+  };
+  var $ = function (id) { return document.getElementById(id); };
+  var roleButtons = [].slice.call(document.querySelectorAll(".role"));
+  var log = $("demo-log"), startBtn = $("demo-start"), endBtn = $("demo-end");
+  if (!log || !startBtn) return;
+
+  var role = "dental", agentName = "Agent";
+  var ctx = null, mic = null, micNode = null, ws = null, streamSid = "";
+  var live = false, timeUp = false, timerId = null, lastAgentLine = null;
+  // Playback: received audio is gathered into buffers and played back to back.
+  var queue = [], queued = 0, flushTimer = null, nextTime = 0, sources = [], marks = [];
+
+  // G.711 mu-law, both directions.
+  var MULAW = new Float32Array(256);
+  for (var i = 0; i < 256; i++) {
+    var u = ~i & 0xff, s = (((u & 0x0f) << 3) + 0x84) << ((u >> 4) & 7);
+    MULAW[i] = ((u & 0x80) ? 0x84 - s : s - 0x84) / 32768;
+  }
+  function encodeMulaw(x) {
+    var v = Math.max(-1, Math.min(1, x)) * 32767 | 0, sign = 0;
+    if (v < 0) { v = -v; sign = 0x80; }
+    v = Math.min(v, 32635) + 0x84;
+    var exp = 7;
+    for (var mask = 0x4000; (v & mask) === 0 && exp > 0; exp--, mask >>= 1) {}
+    return ~(sign | (exp << 4) | ((v >> (exp + 3)) & 0x0f)) & 0xff;
+  }
+
+  // Runs on the audio thread: averages the microphone down to 8 kHz and
+  // hands over 20 ms at a time.
+  var WORKLET = "class P extends AudioWorkletProcessor{constructor(){super();this.r=sampleRate/8000;this.a=0;this.s=0;this.n=0;this.o=new Float32Array(160);this.l=0}" +
+    "process(i){var c=i[0]&&i[0][0];if(!c)return true;for(var k=0;k<c.length;k++){this.s+=c[k];this.n++;this.a+=1;if(this.a>=this.r){this.a-=this.r;this.o[this.l++]=this.s/this.n;this.s=0;this.n=0;" +
+    "if(this.l===160){this.port.postMessage(this.o.slice(0));this.l=0}}}return true}}registerProcessor('pcm8k',P)";
+
+  function setStatus(text) { $("demo-status").textContent = text; }
+  function showError(text) { var e = $("demo-error"); e.textContent = text; e.hidden = !text; }
+  function addLine(kind, label, text) {
+    var p = document.createElement("p"), small = document.createElement("small"), span = document.createElement("span");
+    p.className = "line " + kind;
+    small.textContent = label;
+    span.textContent = text;
+    p.appendChild(small); p.appendChild(span);
+    log.appendChild(p);
+    log.scrollTop = log.scrollHeight;
+    return span;
+  }
+  function clearActivity() {
+    var a = log.querySelector(".demo-activity");
+    if (a) a.remove();
+  }
+  function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+  function flush() {
+    clearTimeout(flushTimer); flushTimer = null;
+    if (!queued || !ctx) return;
+    var buf = ctx.createBuffer(1, queued, 8000), ch = buf.getChannelData(0), at = 0;
+    queue.forEach(function (f) { ch.set(f, at); at += f.length; });
+    queue = []; queued = 0;
+    var src = ctx.createBufferSource();
+    src.buffer = buf; src.connect(ctx.destination);
+    var t = Math.max(ctx.currentTime + 0.06, nextTime);
+    src.start(t); nextTime = t + buf.duration;
+    sources.push(src);
+    src.onended = function () { sources = sources.filter(function (x) { return x !== src; }); };
+  }
+  function onMedia(b64) {
+    var bin = atob(b64), f = new Float32Array(bin.length);
+    for (var k = 0; k < bin.length; k++) f[k] = MULAW[bin.charCodeAt(k)];
+    queue.push(f); queued += f.length;
+    clearTimeout(flushTimer);
+    if (queued >= 16000) flush(); else flushTimer = setTimeout(flush, 30);
+  }
+  // The server marks the end of a reply; it is told when playback gets there.
+  function onMark(name) {
+    flush();
+    var wait = ctx ? Math.max(0, nextTime - ctx.currentTime) * 1000 : 0;
+    var m = { name: name, timer: setTimeout(function () { echoMark(m); }, wait) };
+    marks.push(m);
+  }
+  function echoMark(m) {
+    clearTimeout(m.timer);
+    marks = marks.filter(function (x) { return x !== m; });
+    send({ event: "mark", streamSid: streamSid, mark: { name: m.name } });
+  }
+  function stopPlayback() {
+    clearTimeout(flushTimer); flushTimer = null; queue = []; queued = 0; nextTime = 0;
+    sources.forEach(function (src) { src.onended = null; try { src.stop(); } catch (e) {} });
+    sources = [];
+    marks.slice().forEach(echoMark);
+  }
+
+  function onEvent(m) {
+    switch (m.event) {
+      case "media": onMedia(m.media.payload); break;
+      case "clear": stopPlayback(); break;
+      case "mark": onMark(m.mark.name); break;
+      case "assistant_text":
+        clearActivity();
+        if (m.text) lastAgentLine = addLine("agent", agentName, m.text);
+        setStatus("On the call");
+        break;
+      case "transcript":
+        if (m.text) addLine("caller", "You", m.text);
+        break;
+      case "assistant_interrupted":
+        if (lastAgentLine && m.heardText) lastAgentLine.textContent = m.heardText + " …";
+        break;
+      case "tool_activity":
+        clearActivity();
+        var a = document.createElement("p");
+        a.className = "demo-activity";
+        a.textContent = ACTIVITY[m.name] || "One moment…";
+        log.appendChild(a); log.scrollTop = log.scrollHeight;
+        break;
+      case "demo_ended":
+        timeUp = true;
+        setStatus("Time is up");
+        break;
+    }
+  }
+
+  function startTimer(seconds) {
+    var end = Date.now() + seconds * 1000, el = $("demo-timer");
+    function tick() {
+      var left = Math.max(0, Math.round((end - Date.now()) / 1000));
+      el.textContent = Math.floor(left / 60) + ":" + ("0" + (left % 60)).slice(-2);
+    }
+    tick(); timerId = setInterval(tick, 500);
+  }
+
+  function setLive(on) {
+    live = on;
+    $("demo-dot").classList.toggle("idle", !on);
+    startBtn.hidden = on; endBtn.hidden = !on;
+    roleButtons.forEach(function (b) { b.disabled = on; });
+  }
+
+  // Tear the call down. `now` cuts the audio (the visitor hung up);
+  // otherwise what is still queued (a goodbye) plays out first.
+  function finish(status, now) {
+    if (!live && !ctx) return;
+    setLive(false);
+    clearInterval(timerId); $("demo-timer").textContent = "";
+    clearActivity();
+    if (mic) { mic.getTracks().forEach(function (t) { t.stop(); }); mic = null; }
+    if (micNode) { micNode.port.onmessage = null; micNode.disconnect(); micNode = null; }
+    if (ws) {
+      var w = ws; ws = null;
+      w.onclose = w.onmessage = w.onerror = null;
+      if (w.readyState <= 1) { try { w.send(JSON.stringify({ event: "stop", streamSid: streamSid })); } catch (e) {} w.close(); }
+    }
+    if (now) stopPlayback(); else flush();
+    var c = ctx; ctx = null;
+    var wait = (c && !now) ? Math.max(0, nextTime - c.currentTime) * 1000 + 300 : 0;
+    marks.forEach(function (m) { clearTimeout(m.timer); }); marks = [];
+    setTimeout(function () { if (c) c.close(); sources = []; nextTime = 0; }, wait);
+    setStatus(status || "Call ended");
+    startBtn.disabled = false; startBtn.textContent = "Call again";
+    if (lastAgentLine) $("demo-cta").hidden = false;
+  }
+
+  function start() {
+    if (live || ctx) return;
+    showError("");
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC || !window.AudioWorkletNode || !navigator.mediaDevices || !window.WebSocket) {
+      showError("This browser cannot make the demo call. Try a current version of Chrome, Edge, Safari or Firefox.");
+      return;
+    }
+    startBtn.disabled = true;
+    log.textContent = ""; lastAgentLine = null; timeUp = false; $("demo-cta").hidden = true;
+    // Created inside the click, so the browser lets it play sound.
+    ctx = new AC();
+    var mine = ctx;
+    function fail(message) {
+      if (ctx !== mine) return;
+      finish("Ready when you are", true);
+      startBtn.textContent = "Start the call";
+      showError(message);
+    }
+    setStatus("Waiting for the microphone…");
+    navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } })
+      .then(function (stream) {
+        if (ctx !== mine) { stream.getTracks().forEach(function (t) { t.stop(); }); throw { silent: true }; }
+        mic = stream;
+        setStatus("Connecting…");
+        var url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
+        return Promise.all([
+          ctx.audioWorklet.addModule(url),
+          ctx.resume(),
+          fetch(API + "/demo/session", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role: role }) })
+            .then(function (res) {
+              return res.json().catch(function () { return {}; }).then(function (body) {
+                if (!res.ok) throw { message: body.message || "The demo is not available right now. Please try again later." };
+                return body;
+              });
+            }, function () { throw { message: "Could not reach the demo. Check your connection and try again." }; })
+        ]);
+      }, function () {
+        throw { message: "The call needs your microphone. Allow microphone access for this page and try again." };
+      })
+      .then(function (r) {
+        if (ctx !== mine) return;
+        var session = r[2];
+        agentName = session.agentName || "Agent";
+        streamSid = "MZ" + Math.random().toString(16).slice(2);
+        ws = new WebSocket(API.replace(/^http/, "ws") + "/media-stream");
+        ws.onopen = function () {
+          send({ event: "connected", protocol: "Call", version: "1.0.0" });
+          send({ event: "start", streamSid: streamSid, start: { callSid: "DEMO", tracks: ["inbound"], customParameters: { demoToken: session.token } } });
+          var source = ctx.createMediaStreamSource(mic), quiet = ctx.createGain();
+          micNode = new AudioWorkletNode(ctx, "pcm8k");
+          quiet.gain.value = 0;
+          source.connect(micNode); micNode.connect(quiet); quiet.connect(ctx.destination);
+          micNode.port.onmessage = function (e) {
+            var pcm = e.data, bin = "";
+            for (var k = 0; k < pcm.length; k++) bin += String.fromCharCode(encodeMulaw(pcm[k]));
+            send({ event: "media", streamSid: streamSid, media: { payload: btoa(bin) } });
+          };
+          setLive(true);
+          setStatus("Ringing…");
+          startTimer(session.maxSeconds || 180);
+        };
+        ws.onmessage = function (e) { try { onEvent(JSON.parse(e.data)); } catch (err) {} };
+        ws.onerror = function () { if (!live) fail("Could not connect the call. Please try again."); };
+        ws.onclose = function () {
+          if (!live) return fail("Could not connect the call. Please try again.");
+          finish(!lastAgentLine ? "The call could not start" : timeUp ? "Time is up" : "Call ended", false);
+        };
+      })
+      .catch(function (err) { if (!err || !err.silent) fail((err && err.message) || "Something went wrong starting the call. Please try again."); });
+  }
+
+  roleButtons.forEach(function (b) {
+    b.addEventListener("click", function () {
+      if (live || ctx) return;
+      role = b.getAttribute("data-role");
+      roleButtons.forEach(function (x) { x.setAttribute("aria-checked", x === b ? "true" : "false"); });
+      $("demo-title").textContent = TITLES[role];
+      startBtn.textContent = "Start the call"; setStatus("Ready when you are");
+    });
+  });
+  startBtn.addEventListener("click", start);
+  endBtn.addEventListener("click", function () { finish("Call ended", true); });
+  window.addEventListener("pagehide", function () { finish("Call ended", true); });
+})();
+</script>
 <!-- LinkedIn Insight Tag -->
 <script type="text/javascript">
 _linkedin_partner_id = "10636596";
