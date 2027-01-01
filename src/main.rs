@@ -142,6 +142,37 @@ async fn main() {
             steve_assist::twilio::signature::require_twilio_signature,
         ));
 
+    // The public demo on the landing page: its own CORS, for the pages named
+    // in DEMO_ORIGINS. Without that variable the route answers 404.
+    let demo_origins: Vec<axum::http::HeaderValue> = state
+        .demo
+        .as_ref()
+        .map(|g| {
+            tracing::info!(
+                "Demo calls: on for {:?}, {}s per call",
+                g.limits.origins,
+                g.limits.max_call.as_secs()
+            );
+            g.limits
+                .origins
+                .iter()
+                .map(|o| {
+                    o.parse()
+                        .unwrap_or_else(|e| panic!("invalid origin {o:?} in DEMO_ORIGINS: {e}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let demo_routes = Router::new()
+        .route("/demo/session", post(handlers::demo::create_session))
+        .with_state(state.clone())
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list(demo_origins))
+                .allow_methods([Method::POST, Method::OPTIONS])
+                .allow_headers([HeaderName::from_static("content-type")]),
+        );
+
     let app = Router::new()
         .route("/media-stream", any(handlers::media_stream::media_stream))
         // Authenticated by Stripe's signature over the raw body.
@@ -154,12 +185,19 @@ async fn main() {
         .merge(twilio_routes)
         .merge(api_routes)
         .with_state(state)
-        .layer(cors);
+        .layer(cors)
+        .merge(demo_routes);
 
     let listener = TcpListener::bind(format!("0.0.0.0:{port}"))
         .await
         .expect("Failed to bind to port");
 
     tracing::info!("Server running on port {port}");
-    axum::serve(listener, app).await.expect("Server error");
+    // Handlers that limit by address (the demo) read the peer address.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .expect("Server error");
 }

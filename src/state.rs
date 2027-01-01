@@ -4,6 +4,7 @@ use std::sync::Arc;
 use firestore::FirestoreDb;
 
 use crate::services::db::{self, AgentProfile, OrgDb};
+use crate::services::demo::DemoGuard;
 use crate::services::llm::{self, LlmProvider};
 use crate::services::stripe::StripeClient;
 use crate::services::tokens::Signer;
@@ -44,6 +45,9 @@ pub struct AppState {
     /// Stripe billing. `None` (no `STRIPE_API_KEY`) means nothing is billed
     /// and no organization is ever limited.
     pub stripe: Option<StripeClient>,
+    /// Public demo calls from the landing page and their limits. `None` (no
+    /// `DEMO_ORIGINS`) means the demo is off.
+    pub demo: Option<Arc<DemoGuard>>,
 }
 
 impl AppState {
@@ -107,6 +111,7 @@ impl AppState {
                 .trim_end_matches('/')
                 .to_string(),
             stripe: StripeClient::from_env(),
+            demo: DemoGuard::from_env(),
         }
     }
 }

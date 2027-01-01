@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::http::{HeaderMap, header};
 use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -15,7 +16,7 @@ use crate::services::speech::SpeechEvent;
 use crate::services::tokens::Claims;
 use crate::services::turn_taking::{self, CallerTurn, Playback};
 use crate::services::{
-    assistant, billing, calendar_tools, call_control, db, elevenlabs, llm, speech,
+    assistant, billing, calendar_tools, call_control, db, demo, elevenlabs, llm, speech,
 };
 use crate::state::AppState;
 use crate::twilio::{audio, dtmf, messages as twilio_msg};
@@ -23,11 +24,18 @@ use crate::twilio::{audio, dtmf, messages as twilio_msg};
 pub async fn media_stream(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    ws.on_upgrade(|socket| handle_connection(socket, state))
+    // Only a browser sends an Origin; a demo call must come from a page that
+    // is allowed to offer the demo.
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    ws.on_upgrade(|socket| handle_connection(socket, state, origin))
 }
 
-async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
+async fn handle_connection(socket: WebSocket, state: Arc<AppState>, origin: Option<String>) {
     tracing::info!("Twilio WebSocket connected");
 
     let (twilio_sink, mut twilio_stream) = socket.split();
@@ -58,6 +66,9 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
     // Set when a benchmark harness runs this call in evaluation mode
     // (services/eval_mode.rs); never set for a Twilio call.
     let eval: Arc<OnceLock<Arc<EvalBridge>>> = Arc::new(OnceLock::new());
+    // Signalled when the stream turns out to be a public demo call, which
+    // starts its (short) time limit.
+    let demo_started = Arc::new(tokio::sync::Notify::new());
 
     // Create audio channel upfront
     let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(100);
@@ -89,7 +100,10 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
         let eval = eval.clone();
         let playback = playback.clone();
         let state = state.clone();
+        let demo_started = demo_started.clone();
         async move {
+            // Audio bytes a demo call has sent, to hold it to real time.
+            let mut demo_audio_bytes: u64 = 0;
             while let Some(Ok(msg)) = twilio_stream.next().await {
                 let Message::Text(text) = msg else {
                     continue;
@@ -112,8 +126,27 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
 
                         // Nothing below runs for a stream that cannot prove
                         // which organization it belongs to.
-                        let (odb, token_profile_id) = match authorize_stream(&state, &start).await {
-                            Ok(auth) => auth,
+                        let mut start = start;
+                        let auth = if org.get().is_some() {
+                            // Before anything is spent on it, and before a
+                            // demo token could be used up.
+                            tracing::warn!("Ignoring a second start event on one stream");
+                            continue;
+                        } else {
+                            authorize_stream(&state, &start, origin.as_deref()).await
+                        };
+                        let (odb, token_profile_id, demo_call) = match auth {
+                            Ok(StreamAuth::Org(odb, profile_id)) => (odb, profile_id, None),
+                            Ok(StreamAuth::Demo(call)) => {
+                                // The call id is the server's, whatever the
+                                // page sent: nothing a visitor types may look
+                                // like a Twilio call sid.
+                                start.call_sid = format!("DEMO{}", call.id);
+                                let odb = state
+                                    .org_db(demo::PLACEHOLDER_ORG)
+                                    .expect("the placeholder id is valid");
+                                (odb, None, Some(call))
+                            }
                             Err(reason) => {
                                 tracing::warn!(
                                     "Rejected media stream for call {}: {reason}",
@@ -127,6 +160,9 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                             tracing::warn!("Ignoring a second start event on one stream");
                             continue;
                         }
+                        if demo_call.is_some() {
+                            demo_started.notify_one();
+                        }
                         let _ = call_started.set(std::time::Instant::now());
                         tracing::info!(
                             "Call {} belongs to organization {}",
@@ -138,22 +174,36 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
 
                         // Evaluation mode: a benchmark harness runs a scenario it
                         // controls. Only API-token streams may ask for it.
-                        let eval_session = match eval_mode::from_params(&start.custom_parameters) {
-                            Ok(session) => session,
-                            Err(reason) => {
-                                tracing::warn!(
-                                    "Rejected evaluation stream for call {}: {reason}",
-                                    start.call_sid
-                                );
-                                let _ = twilio_sink.lock().await.send(Message::Close(None)).await;
-                                break;
-                            }
+                        // A demo call is the same thing with a scenario of the
+                        // server's own choosing and no Firestore at all.
+                        let eval_bridge = match demo_call {
+                            Some(call) => Some(EvalBridge::for_demo(call)),
+                            None => match eval_mode::from_params(&start.custom_parameters) {
+                                Ok(session) => session.map(EvalBridge::new),
+                                Err(reason) => {
+                                    tracing::warn!(
+                                        "Rejected evaluation stream for call {}: {reason}",
+                                        start.call_sid
+                                    );
+                                    let _ =
+                                        twilio_sink.lock().await.send(Message::Close(None)).await;
+                                    break;
+                                }
+                            },
                         };
-                        if let Some(session) = eval_session {
-                            let profile_id = token_profile_id
-                                .as_deref()
-                                .unwrap_or(db::DEFAULT_PROFILE_ID);
-                            let mut profile = load_call_profile(&state, &odb, profile_id).await;
+                        if let Some(bridge) = eval_bridge {
+                            let session = &bridge.session;
+                            let mut profile = match &bridge.demo {
+                                Some(call) => {
+                                    Arc::new(call.role.profile(state.template_profile("")))
+                                }
+                                None => {
+                                    let profile_id = token_profile_id
+                                        .as_deref()
+                                        .unwrap_or(db::DEFAULT_PROFILE_ID);
+                                    load_call_profile(&state, &odb, profile_id).await
+                                }
+                            };
                             if let Some(model) = session.model.clone().filter(|m| !m.is_empty()) {
                                 let mut p = (*profile).clone();
                                 p.model = model;
@@ -173,15 +223,18 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                             );
                             *system_prompt.lock().await = prompt.clone();
                             tracing::info!(
-                                "Evaluation call {}: {} scenario tools, model {}",
+                                "{} call {}: {} scenario tools, model {}",
+                                match &bridge.demo {
+                                    Some(call) => format!("Demo ({})", call.role.id),
+                                    None => "Evaluation".to_string(),
+                                },
                                 start.call_sid,
                                 session.tools.len(),
                                 profile.model
                             );
                             let fixed_greeting =
                                 session.greeting.clone().filter(|g| !g.trim().is_empty());
-                            let bridge = Arc::new(EvalBridge::new(session));
-                            let _ = eval.set(bridge);
+                            let _ = eval.set(Arc::new(bridge));
 
                             let greeting = match fixed_greeting {
                                 Some(g) => Some(g),
@@ -552,6 +605,16 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
                             continue;
                         }
                         let raw = audio::decode_payload(&media.payload);
+                        // A demo call may not send audio faster than it is
+                        // spoken: what is transcribed is what is paid for.
+                        if eval.get().is_some_and(|b| b.demo.is_some()) {
+                            let elapsed = call_started.get().map_or(0, |t| t.elapsed().as_secs());
+                            demo_audio_bytes += raw.len() as u64;
+                            if demo_audio_bytes > demo_audio_allowance(elapsed) {
+                                demo_audio_bytes -= raw.len() as u64;
+                                continue;
+                            }
+                        }
                         if audio_tx.send(raw).await.is_err() {
                             tracing::error!("Speech audio channel closed");
                             break;
@@ -598,14 +661,41 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
             playback: playback.clone(),
             user_speaking: Arc::new(AtomicBool::new(false)),
             consecutive_farewells: Arc::new(AtomicU32::new(0)),
+            consecutive_failures: Arc::new(AtomicU32::new(0)),
         };
         async move { run_turn_manager(ctx, speech_rx).await }
     };
 
     let max_call = call_control::max_call_duration();
+    let demo_max_call = state.demo.as_ref().map_or(max_call, |g| g.limits.max_call);
     tokio::select! {
         _ = twilio_task => tracing::info!("Twilio task ended"),
         _ = speech_task => tracing::info!("Speech task ended"),
+        // A demo call that reaches its limit: say so, then end it here. The
+        // stream is not read again, so a page that ignores the close cannot
+        // keep the call going.
+        _ = async { demo_started.notified().await; tokio::time::sleep(demo_max_call).await } => {
+            tracing::info!("Demo call reached its limit of {}s; ending it", demo_max_call.as_secs());
+            let sid = stream_sid.lock().await.clone().unwrap_or_default();
+            playback.lock().await.take();
+            let clear = serde_json::to_string(&twilio_msg::ClearMessage::new(sid.clone()))
+                .expect("serializable");
+            let _ = twilio_sink.lock().await.send(Message::Text(clear.into())).await;
+            EvalBridge::emit(&twilio_sink, &sid, "demo_ended", json!({ "reason": "time_limit" })).await;
+            EvalBridge::emit(
+                &twilio_sink,
+                &sid,
+                "assistant_text",
+                json!({ "text": demo::TIME_LIMIT_FAREWELL }),
+            )
+            .await;
+            let profile = call_profile.lock().await.clone();
+            match speak(&state, &profile, &twilio_sink, &sid, demo::TIME_LIMIT_FAREWELL).await {
+                Ok(bytes) => tokio::time::sleep(call_control::playout_delay(bytes)).await,
+                Err(e) => tracing::warn!("Demo farewell TTS error: {e}"),
+            }
+            let _ = twilio_sink.lock().await.send(Message::Close(None)).await;
+        }
         _ = tokio::time::sleep(max_call) => {
             tracing::warn!("Call exceeded MAX_CALL_SECONDS ({}s); ending it", max_call.as_secs());
             let mut sink = twilio_sink.lock().await;
@@ -624,8 +714,12 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>) {
     }
 
     // Evaluation calls leave no trace: no metering, no summary, no memories.
-    if eval.get().is_some() {
-        tracing::info!("Evaluation call ended");
+    if let Some(bridge) = eval.get() {
+        match &bridge.demo {
+            // Frees the demo line and counts the call against the limits.
+            Some(call) => call.finish(),
+            None => tracing::info!("Evaluation call ended"),
+        }
         return;
     }
 
@@ -816,16 +910,32 @@ fn first_sentence(text: &str) -> &str {
     text
 }
 
+/// What a media stream proved to be.
+enum StreamAuth {
+    /// A call of an organization, and the profile its number is routed to.
+    Org(OrgDb, Option<String>),
+    /// A public demo call (`services/demo.rs`), which has no organization.
+    Demo(Arc<demo::DemoCall>),
+}
+
+/// Audio a demo call may have sent `elapsed_secs` into the call: real time
+/// (8000 μ-law bytes per second) plus a quarter, and three seconds of slack
+/// for a browser that delivers in bursts.
+fn demo_audio_allowance(elapsed_secs: u64) -> u64 {
+    (elapsed_secs + 3) * 10_000
+}
+
 /// Work out which organization a media stream belongs to, from a token this
 /// server signed. Twilio streams carry the `streamToken` their webhook put in
 /// the TwiML, bound to the call sid and short-lived. Other clients (the
 /// Bluetooth bridge, the e2e harness) carry an organization API token, which
-/// must still be on record and not revoked. Returns the organization and the
-/// profile the phone number is routed to, if any.
+/// must still be on record and not revoked. A landing-page demo carries a
+/// demo token instead and belongs to no organization.
 async fn authorize_stream(
     state: &AppState,
     start: &twilio_msg::StartMeta,
-) -> Result<(OrgDb, Option<String>), String> {
+    origin: Option<&str>,
+) -> Result<StreamAuth, String> {
     let params = &start.custom_parameters;
 
     if let Some(token) = params.get("streamToken") {
@@ -843,9 +953,30 @@ async fn authorize_stream(
                     return Err("stream token has expired".into());
                 }
                 let odb = state.org_db(&org_id).map_err(|e| e.to_string())?;
-                Ok((odb, profile_id))
+                Ok(StreamAuth::Org(odb, profile_id))
             }
             _ => Err("invalid stream token".into()),
+        };
+    }
+
+    // A demo call from the landing page: no organization, and every other
+    // parameter of the stream is ignored.
+    if let Some(token) = params.get(demo::TOKEN_PARAM) {
+        let Some(guard) = state.demo.as_ref() else {
+            return Err("demo calls are off".into());
+        };
+        if !guard.origin_allowed(origin) {
+            return Err(format!("demo call from origin {origin:?}"));
+        }
+        let Some(Claims::Demo { call_id, exp }) = state.signer.verify(token) else {
+            return Err("invalid demo token".into());
+        };
+        if exp < chrono::Utc::now().timestamp() {
+            return Err("demo token has expired".into());
+        }
+        return match guard.begin(&call_id, Instant::now()) {
+            Some(call) => Ok(StreamAuth::Demo(Arc::new(call))),
+            None => Err(format!("demo call {call_id} was already used or expired")),
         };
     }
 
@@ -855,7 +986,7 @@ async fn authorize_stream(
         };
         let odb = state.org_db(&org_id).map_err(|e| e.to_string())?;
         return match db::get_api_token(&odb, &token_id).await {
-            Ok(Some(record)) if !record.revoked => Ok((odb, None)),
+            Ok(Some(record)) if !record.revoked => Ok(StreamAuth::Org(odb, None)),
             Ok(_) => Err(format!("API token {token_id} is revoked or unknown")),
             Err(e) => Err(format!("API token lookup failed: {e}")),
         };
@@ -1030,7 +1161,18 @@ struct CallCtx {
     /// that is ready waits rather than talk over them.
     user_speaking: Arc<AtomicBool>,
     consecutive_farewells: Arc<AtomicU32>,
+    /// Turns in a row the model could not answer (see `apologize_for_failure`).
+    consecutive_failures: Arc<AtomicU32>,
 }
+
+/// Said when the model could not answer a turn, so the caller is not left in
+/// silence.
+const FAILURE_RETRY: &str = "Sorry, I had a problem on my end. Could you say that again?";
+/// Said when it could not answer the next turn either; the call then ends.
+const FAILURE_GOODBYE: &str =
+    "I'm sorry, I'm having technical problems right now. Please try again a little later. Goodbye.";
+/// Failed turns in a row after which the call is ended.
+const MAX_CONSECUTIVE_FAILURES: u32 = 2;
 
 /// A turn's lifecycle, decided once: it either starts speaking or is cancelled.
 const TURN_THINKING: u8 = 0;
@@ -1316,7 +1458,7 @@ async fn run_turn(ctx: CallCtx, transcript: String, turn_index: u32, phase: Arc<
         Ok(t) => t,
         Err(e) => {
             tracing::error!("LLM tool loop error: {e}");
-            return false;
+            return apologize_for_failure(&ctx, &profile, &sid, &csid, &phase).await;
         }
     };
     if turn.cancelled {
@@ -1327,8 +1469,9 @@ async fn run_turn(ctx: CallCtx, transcript: String, turn_index: u32, phase: Arc<
     let ai_response = turn.text.clone();
     if ai_response.is_empty() {
         tracing::warn!("LLM returned empty final response");
-        return false;
+        return apologize_for_failure(&ctx, &profile, &sid, &csid, &phase).await;
     }
+    ctx.consecutive_failures.store(0, Ordering::SeqCst);
     tracing::info!("Assistant: {ai_response}");
 
     // Hang-up decision: the tool, or (fallbacks for models that end the
@@ -1402,11 +1545,11 @@ async fn run_turn(ctx: CallCtx, transcript: String, turn_index: u32, phase: Arc<
         .lock()
         .await
         .push(llm::Message::assistant_text(turn.text.clone()));
-    if eval_bridge.is_some() {
-        EvalBridge::emit(
-            &ctx.sink,
-            &sid,
-            "assistant_text",
+    if let Some(bridge) = &eval_bridge {
+        // A harness gets the accounting; a demo page only the words.
+        let body = if bridge.demo.is_some() {
+            json!({ "text": spoken_text })
+        } else {
             json!({
                 "text": spoken_text,
                 "model": profile.model,
@@ -1416,9 +1559,9 @@ async fn run_turn(ctx: CallCtx, transcript: String, turn_index: u32, phase: Arc<
                     "toolRounds": turn.tool_rounds,
                     "llmMs": llm_ms as u64,
                 },
-            }),
-        )
-        .await;
+            })
+        };
+        EvalBridge::emit(&ctx.sink, &sid, "assistant_text", body).await;
     } else {
         let db = odb.clone();
         let csid = csid.clone();
@@ -1495,30 +1638,84 @@ async fn run_turn(ctx: CallCtx, transcript: String, turn_index: u32, phase: Arc<
     // makes the Bluetooth bridge hang up; for Twilio also ask the REST
     // API, so the call cannot linger if the stream close is missed.
     if hang_up {
-        let delay = call_control::playout_delay(audio_bytes);
-        tracing::info!(
-            "Ending call {csid} after farewell ({} ms playout)",
-            delay.as_millis()
-        );
-        tokio::time::sleep(delay).await;
-        if let Err(e) = ctx.sink.lock().await.send(Message::Close(None)).await {
-            tracing::warn!("Failed to close stream: {e}");
-        }
-        if call_control::is_twilio_call(&csid) {
-            let (sid_acct, tok) = (
-                state.twilio_account_sid.clone(),
-                state.twilio_auth_token.clone(),
-            );
-            let csid = csid.clone();
-            tokio::spawn(async move {
-                if let Err(e) = call_control::twilio_hangup(&sid_acct, &tok, &csid).await {
-                    tracing::warn!("Twilio hangup for {csid} failed: {e}");
-                }
-            });
-        }
+        close_call(&ctx, &csid, audio_bytes).await;
         return true;
     }
     false
+}
+
+/// End the call once `audio_bytes` of a last reply have played: close the
+/// stream, and for a Twilio call also complete it through the REST API.
+async fn close_call(ctx: &CallCtx, csid: &str, audio_bytes: usize) {
+    let delay = call_control::playout_delay(audio_bytes);
+    tracing::info!(
+        "Ending call {csid} after farewell ({} ms playout)",
+        delay.as_millis()
+    );
+    tokio::time::sleep(delay).await;
+    if let Err(e) = ctx.sink.lock().await.send(Message::Close(None)).await {
+        tracing::warn!("Failed to close stream: {e}");
+    }
+    if call_control::is_twilio_call(csid) {
+        let (sid_acct, tok) = (
+            ctx.state.twilio_account_sid.clone(),
+            ctx.state.twilio_auth_token.clone(),
+        );
+        let csid = csid.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = call_control::twilio_hangup(&sid_acct, &tok, &csid).await {
+                tracing::warn!("Twilio hangup for {csid} failed: {e}");
+            }
+        });
+    }
+}
+
+/// The model could not answer a turn (a provider error, or an empty reply).
+/// The caller is not left in silence: they are asked to repeat, and when the
+/// next turn fails too they are told so and the call ends. The apology stays
+/// out of the history, so the caller's unanswered words are joined with what
+/// they say next. Returns whether the call was ended.
+async fn apologize_for_failure(
+    ctx: &CallCtx,
+    profile: &AgentProfile,
+    sid: &str,
+    csid: &str,
+    phase: &AtomicU8,
+) -> bool {
+    // As for any reply: not if the caller has already said more.
+    if phase
+        .compare_exchange(
+            TURN_THINKING,
+            TURN_SPEAKING,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let failures = ctx.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
+    let give_up = failures >= MAX_CONSECUTIVE_FAILURES;
+    let text = if give_up {
+        FAILURE_GOODBYE
+    } else {
+        FAILURE_RETRY
+    };
+    tracing::warn!("Turn of {csid} failed ({failures} in a row); saying: {text}");
+    if ctx.eval.get().is_some() {
+        EvalBridge::emit(&ctx.sink, sid, "assistant_text", json!({ "text": text })).await;
+    }
+    let audio_bytes = match speak(&ctx.state, profile, &ctx.sink, sid, text).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::error!("ElevenLabs TTS error: {e}");
+            0
+        }
+    };
+    if give_up {
+        close_call(ctx, csid, audio_bytes).await;
+    }
+    give_up
 }
 
 /// Where an evaluation call's tool calls go: back to the harness over the
@@ -1825,6 +2022,9 @@ mod turn_taking_e2e {
                 .pop_front()
                 .unwrap_or((0, "Okay.".into()));
             tokio::time::sleep(Duration::from_millis(delay)).await;
+            if text == "!fail" {
+                return Err("the provider is down".into());
+            }
             Ok(Completion {
                 text,
                 ..Default::default()
@@ -1904,6 +2104,7 @@ mod turn_taking_e2e {
             google_oauth: None,
             dashboard_origin: "http://localhost".into(),
             stripe: None,
+            demo: None,
         });
         let conversation: Arc<Mutex<Vec<llm::Message>>> = Arc::new(Mutex::new(Vec::new()));
         let (speech_tx, speech_rx) = mpsc::channel::<SpeechEvent>(64);
@@ -1947,6 +2148,7 @@ mod turn_taking_e2e {
                             playback: Arc::new(Mutex::new(None)),
                             user_speaking: Arc::new(AtomicBool::new(false)),
                             consecutive_farewells: Arc::new(AtomicU32::new(0)),
+                            consecutive_failures: Arc::new(AtomicU32::new(0)),
                         };
                         // Inbound side, as in the Twilio task: mark echoes.
                         let playback = ctx.playback.clone();
@@ -2157,6 +2359,47 @@ mod turn_taking_e2e {
             matches!(&conv[1], llm::Message::Assistant(t) if t == "Hello!"),
             "{conv:?}"
         );
+
+        // 6. A model failure is not silence: the caller is asked to repeat and
+        //    the next answer covers both things they said. A second failure
+        //    in a row ends the call with an explanation.
+        let spoken = |ev: &[serde_json::Value]| -> Vec<String> {
+            ev.iter()
+                .filter(|e| e["event"] == "assistant_text")
+                .map(|e| e["text"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut h = harness(
+            &fs,
+            vec![
+                (0, "!fail"),
+                (0, "Sure, Friday."),
+                (0, "!fail"),
+                (0, "!fail"),
+            ],
+        )
+        .await;
+        h.say(SpeechEvent::TurnEnded("Can I come on Friday?".into()))
+            .await;
+        let (ev, media) = h.collect(400).await;
+        assert_eq!(spoken(&ev), [FAILURE_RETRY]);
+        assert!(media > 0, "the apology is spoken");
+        h.say(SpeechEvent::TurnEnded("I asked about Friday.".into()))
+            .await;
+        let (ev, _) = h.collect(1200).await;
+        assert_eq!(spoken(&ev), ["Sure, Friday."]);
+        let second = h.llm.seen.lock().unwrap()[1].clone();
+        assert!(
+            matches!(second.last(), Some(llm::Message::User(t))
+                if t.contains("Can I come on Friday?") && t.contains("I asked about Friday.")),
+            "{second:?}"
+        );
+        h.say(SpeechEvent::TurnEnded("And on Monday?".into())).await;
+        let (ev, _) = h.collect(400).await;
+        assert_eq!(spoken(&ev), [FAILURE_RETRY], "the count starts again");
+        h.say(SpeechEvent::TurnEnded("Hello?".into())).await;
+        let (ev, _) = h.collect(400).await;
+        assert_eq!(spoken(&ev), [FAILURE_GOODBYE]);
     }
 
     /// Throwaway credentials for the offline Firestore client; never used to

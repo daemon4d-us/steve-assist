@@ -1,6 +1,6 @@
 //! Signed, tamper-proof tokens the server hands out and later verifies itself.
 //!
-//! Three kinds exist, and a token of one kind never verifies as another:
+//! Four kinds exist, and a token of one kind never verifies as another:
 //! - `Stream`: put into the TwiML by a (signature-checked) Twilio webhook and
 //!   presented by Twilio on the media stream's `start` event. It is the only
 //!   way a Twilio stream learns which organization it belongs to.
@@ -8,6 +8,9 @@
 //!   (the Bluetooth bridge, the e2e harness). Revocable through its record in
 //!   `orgs/{org}/api_tokens/{token_id}`.
 //! - `OauthState`: the `state` parameter of the Google Calendar OAuth flow.
+//! - `Demo`: handed to a landing-page visitor for one demo call
+//!   (`services/demo.rs`). It belongs to no organization; the call id in it
+//!   is good for one stream and only for a minute.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -39,6 +42,10 @@ pub enum Claims {
     OauthState {
         org_id: String,
         label: String,
+        exp: i64,
+    },
+    Demo {
+        call_id: String,
         exp: i64,
     },
 }
@@ -144,6 +151,17 @@ mod tests {
             token.split_once('.').unwrap().1
         );
         assert_eq!(signer.verify(&forged), None);
+    }
+
+    #[test]
+    fn a_demo_token_is_not_an_api_token() {
+        let signer = Signer::new("secret");
+        let token = signer.sign(&Claims::Demo {
+            call_id: "abc".into(),
+            exp: 42,
+        });
+        assert!(matches!(signer.verify(&token), Some(Claims::Demo { .. })));
+        assert!(!matches!(signer.verify(&token), Some(Claims::Api { .. })));
     }
 
     #[test]
