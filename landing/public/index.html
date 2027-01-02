@@ -229,7 +229,7 @@
 
     <section id="try">
       <h2>Talk to it now</h2>
-      <p class="section-lede">Pick a business and have a real conversation, right here in your browser. No sign-up. Each call can last up to three minutes.</p>
+      <p class="section-lede">Pick a business and have a real conversation, right here in your browser. No sign-up. Each call can last up to three minutes. At the end, the agent can book you an onboarding call with our team.</p>
       <div class="try">
         <div class="roles" role="radiogroup" aria-label="Choose a business to call">
           <button type="button" class="role" role="radio" aria-checked="true" data-role="dental">
@@ -270,7 +270,7 @@
             </div>
             <p class="demo-error" id="demo-error" role="alert" hidden></p>
           </div>
-          <p class="demo-note">These businesses are made up, and so are their calendars. The call uses your microphone; headphones work best. We don't record the audio. The text of the conversation may be logged to improve the service.</p>
+          <p class="demo-note">These businesses are made up, and so are their calendars. The call uses your microphone; headphones work best. We don't record the audio. The text of the conversation may be logged to improve the service. If you ask the agent for an onboarding call, the contact details you give are sent to our team.</p>
         </div>
       </div>
     </section>
@@ -372,7 +372,8 @@
   var ACTIVITY = {
     check_availability: "Checking the schedule…", check_visit_windows: "Checking the schedule…",
     check_table: "Checking the tables…", book_appointment: "Saving the booking…",
-    book_visit: "Saving the booking…", reserve_table: "Saving the reservation…"
+    book_visit: "Saving the booking…", reserve_table: "Saving the reservation…",
+    request_onboarding_call: "Sending your details to the team…"
   };
   var $ = function (id) { return document.getElementById(id); };
   var roleButtons = [].slice.call(document.querySelectorAll(".role"));
@@ -486,6 +487,10 @@
         a.textContent = ACTIVITY[m.name] || "One moment…";
         log.appendChild(a); log.scrollTop = log.scrollHeight;
         break;
+      case "demo_extended":
+        // The demo's time is up; the agent's closing offer gets its own.
+        startTimer(m.seconds || 120);
+        break;
       case "demo_ended":
         timeUp = true;
         setStatus("Time is up");
@@ -494,6 +499,7 @@
   }
 
   function startTimer(seconds) {
+    clearInterval(timerId);
     var end = Date.now() + seconds * 1000, el = $("demo-timer");
     function tick() {
       var left = Math.max(0, Math.round((end - Date.now()) / 1000));

@@ -69,6 +69,7 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>, origin: Opti
     // Signalled when the stream turns out to be a public demo call, which
     // starts its (short) time limit.
     let demo_started = Arc::new(tokio::sync::Notify::new());
+    let demo_handoff = Arc::new(tokio::sync::Notify::new());
 
     // Create audio channel upfront
     let (audio_tx, audio_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(100);
@@ -662,35 +663,74 @@ async fn handle_connection(socket: WebSocket, state: Arc<AppState>, origin: Opti
             user_speaking: Arc::new(AtomicBool::new(false)),
             consecutive_farewells: Arc::new(AtomicU32::new(0)),
             consecutive_failures: Arc::new(AtomicU32::new(0)),
+            demo_handoff: demo_handoff.clone(),
         };
         async move { run_turn_manager(ctx, speech_rx).await }
     };
 
     let max_call = call_control::max_call_duration();
     let demo_max_call = state.demo.as_ref().map_or(max_call, |g| g.limits.max_call);
+    // A demo call's clock: its limit, then, when an onboarding call is
+    // offered, the extra time for that. Completes when the call must end.
+    let demo_clock = async {
+        demo_started.notified().await;
+        tokio::time::sleep(demo_max_call).await;
+        let Some(call) = eval.get().and_then(|bridge| bridge.demo.clone()) else {
+            return;
+        };
+        let more = match call.at_time_limit(std::time::Instant::now()) {
+            demo::AtTimeLimit::End => return,
+            demo::AtTimeLimit::Offer(more) => {
+                tracing::info!(
+                    "Demo call {} reached its limit; offering onboarding",
+                    call.id
+                );
+                demo_handoff.notify_one();
+                more
+            }
+            demo::AtTimeLimit::Extend(more) => more,
+        };
+        let sid = stream_sid.lock().await.clone().unwrap_or_default();
+        EvalBridge::emit(
+            &twilio_sink,
+            &sid,
+            "demo_extended",
+            json!({ "seconds": more.as_secs() }),
+        )
+        .await;
+        tokio::time::sleep(more).await;
+    };
     tokio::select! {
         _ = twilio_task => tracing::info!("Twilio task ended"),
         _ = speech_task => tracing::info!("Speech task ended"),
         // A demo call that reaches its limit: say so, then end it here. The
         // stream is not read again, so a page that ignores the close cannot
         // keep the call going.
-        _ = async { demo_started.notified().await; tokio::time::sleep(demo_max_call).await } => {
-            tracing::info!("Demo call reached its limit of {}s; ending it", demo_max_call.as_secs());
+        _ = demo_clock => {
+            tracing::info!("Demo call reached its time limit; ending it");
             let sid = stream_sid.lock().await.clone().unwrap_or_default();
             playback.lock().await.take();
             let clear = serde_json::to_string(&twilio_msg::ClearMessage::new(sid.clone()))
                 .expect("serializable");
             let _ = twilio_sink.lock().await.send(Message::Text(clear.into())).await;
+            // Cut off in the middle of the onboarding offer, the caller is
+            // told where to write instead.
+            let farewell = match eval.get().and_then(|bridge| bridge.demo.as_ref()) {
+                Some(call) if call.onboarding_offered() && !call.onboarding_requested() => {
+                    demo::TIME_LIMIT_FAREWELL_ONBOARDING
+                }
+                _ => demo::TIME_LIMIT_FAREWELL,
+            };
             EvalBridge::emit(&twilio_sink, &sid, "demo_ended", json!({ "reason": "time_limit" })).await;
             EvalBridge::emit(
                 &twilio_sink,
                 &sid,
                 "assistant_text",
-                json!({ "text": demo::TIME_LIMIT_FAREWELL }),
+                json!({ "text": farewell }),
             )
             .await;
             let profile = call_profile.lock().await.clone();
-            match speak(&state, &profile, &twilio_sink, &sid, demo::TIME_LIMIT_FAREWELL).await {
+            match speak(&state, &profile, &twilio_sink, &sid, farewell).await {
                 Ok(bytes) => tokio::time::sleep(call_control::playout_delay(bytes)).await,
                 Err(e) => tracing::warn!("Demo farewell TTS error: {e}"),
             }
@@ -1163,6 +1203,9 @@ struct CallCtx {
     consecutive_farewells: Arc<AtomicU32>,
     /// Turns in a row the model could not answer (see `apologize_for_failure`).
     consecutive_failures: Arc<AtomicU32>,
+    /// Signalled when a demo call reaches its time limit before the agent
+    /// has offered an onboarding call: the turn manager then makes the offer.
+    demo_handoff: Arc<tokio::sync::Notify>,
 }
 
 /// Said when the model could not answer a turn, so the caller is not left in
@@ -1303,6 +1346,27 @@ async fn run_turn_manager(ctx: CallCtx, mut speech_rx: tokio::sync::mpsc::Receiv
                 if matches!(hang_up, Ok(true)) {
                     break;
                 }
+                continue;
+            }
+            // A demo call is out of time and has not heard the onboarding
+            // offer: it takes the floor. A reply still being prepared is
+            // dropped, one being spoken is cut short like a barge-in.
+            _ = ctx.demo_handoff.notified() => {
+                if let Some(prev) = current.take() {
+                    prev.try_cancel();
+                    if matches!(prev.join.await, Ok(true)) {
+                        break;
+                    }
+                }
+                ctx.interrupt().await;
+                turn_index += 1;
+                let phase = Arc::new(AtomicU8::new(TURN_SPEAKING));
+                let join = tokio::spawn(say_as_turn(
+                    ctx.clone(),
+                    demo::ONBOARDING_HANDOFF,
+                    turn_index,
+                ));
+                current = Some(TurnHandle { phase, join });
                 continue;
             }
         };
@@ -1489,6 +1553,17 @@ async fn run_turn(ctx: CallCtx, transcript: String, turn_index: u32, phase: Arc<
             "Hang-up fallback for {csid}: verbal_marker={verbal_hangup} consecutive_farewells={farewells}"
         );
     }
+    // A demo call does not end before the caller has heard the onboarding
+    // offer: a goodbye that comes first is followed by it.
+    let before_hang_up = match eval_bridge.as_ref().and_then(|b| b.demo.as_ref()) {
+        Some(call) if hang_up => call.before_hang_up(&ai_response, Instant::now()),
+        _ => demo::BeforeHangUp::Allow,
+    };
+    let hang_up = hang_up && before_hang_up == demo::BeforeHangUp::Allow;
+    if before_hang_up != demo::BeforeHangUp::Allow {
+        tracing::info!("Demo call {csid} stays on the line for the onboarding offer");
+        ctx.consecutive_farewells.store(0, Ordering::SeqCst);
+    }
     let ai_response = if verbal_hangup {
         call_control::strip_hangup_markers(&ai_response)
     } else {
@@ -1547,7 +1622,8 @@ async fn run_turn(ctx: CallCtx, transcript: String, turn_index: u32, phase: Arc<
         .push(llm::Message::assistant_text(turn.text.clone()));
     if let Some(bridge) = &eval_bridge {
         // A harness gets the accounting; a demo page only the words.
-        let body = if bridge.demo.is_some() {
+        let body = if let Some(call) = &bridge.demo {
+            call.note_reply(&spoken_text, Instant::now());
             json!({ "text": spoken_text })
         } else {
             json!({
@@ -1641,6 +1717,67 @@ async fn run_turn(ctx: CallCtx, transcript: String, turn_index: u32, phase: Arc<
         close_call(&ctx, &csid, audio_bytes).await;
         return true;
     }
+    if before_hang_up == demo::BeforeHangUp::OfferFirst {
+        // Let the goodbye play, then have the turn manager make the offer.
+        tokio::time::sleep(call_control::playout_delay(audio_bytes)).await;
+        ctx.demo_handoff.notify_one();
+    }
+    false
+}
+
+/// Speak a line the server wrote as if it were the model's reply: it enters
+/// the history, is reported to an evaluation client and can be interrupted
+/// like any other reply. Never ends the call (returns false).
+async fn say_as_turn(ctx: CallCtx, text: &'static str, turn_index: u32) -> bool {
+    let sid = ctx.stream_sid.lock().await.clone().unwrap_or_default();
+    let profile = ctx.call_profile.lock().await.clone();
+    let voice = active_voice(&profile, &ctx.state.elevenlabs_voice_id);
+    let tts_audio =
+        match elevenlabs::text_to_speech(&ctx.state.elevenlabs_api_key, &voice, text).await {
+            Ok(audio) => audio,
+            Err(e) => {
+                tracing::error!("ElevenLabs TTS error: {e}");
+                Vec::new()
+            }
+        };
+    ctx.conversation
+        .lock()
+        .await
+        .push(llm::Message::assistant_text(text.to_string()));
+    if ctx.eval.get().is_some() {
+        EvalBridge::emit(&ctx.sink, &sid, "assistant_text", json!({ "text": text })).await;
+    }
+    if tts_audio.is_empty() {
+        return false;
+    }
+    let started = Instant::now();
+    let mut sink = ctx.sink.lock().await;
+    let clear =
+        serde_json::to_string(&twilio_msg::ClearMessage::new(sid.clone())).expect("serializable");
+    if let Err(e) = sink.send(Message::Text(clear.into())).await {
+        tracing::error!("Failed to send clear: {e}");
+        return false;
+    }
+    for chunk in audio::chunk_audio(&tts_audio) {
+        let media = twilio_msg::OutboundMedia::new(sid.clone(), audio::encode_payload(chunk));
+        let json = serde_json::to_string(&media).expect("serializable");
+        if let Err(e) = sink.send(Message::Text(json.into())).await {
+            tracing::error!("Failed to send audio chunk: {e}");
+            return false;
+        }
+    }
+    let mark_name = format!("reply-{turn_index}");
+    let mark = twilio_msg::MarkMessage::new(sid.clone(), mark_name.clone());
+    let json = serde_json::to_string(&mark).expect("serializable");
+    if let Err(e) = sink.send(Message::Text(json.into())).await {
+        tracing::warn!("Failed to send mark: {e}");
+    }
+    *ctx.playback.lock().await = Some(Playback::new(
+        text.to_string(),
+        mark_name,
+        tts_audio.len(),
+        started,
+    ));
     false
 }
 
@@ -2073,9 +2210,39 @@ mod turn_taking_e2e {
         >,
         llm: Arc<FakeLlm>,
         conversation: Arc<Mutex<Vec<llm::Message>>>,
+        /// What a demo call's clock signals at its time limit.
+        handoff: Arc<tokio::sync::Notify>,
     }
 
     async fn harness(fs: &firestore::FirestoreDb, replies: Vec<(u64, &str)>) -> Harness {
+        harness_for(fs, replies, None).await
+    }
+
+    /// A demo call on which an onboarding call is offered. Its mail server
+    /// does not exist; these scenarios never send a request.
+    fn onboarding_demo_call() -> Arc<demo::DemoCall> {
+        use crate::services::leads::LeadMailer;
+        let mailer = LeadMailer::unencrypted("127.0.0.1", 1, "a@example.test", "b@example.test");
+        let guard = demo::DemoGuard::new(
+            demo::DemoLimits {
+                origins: vec!["https://example.test".into()],
+                ..Default::default()
+            },
+            Some(Arc::new(mailer)),
+        );
+        let now = Instant::now();
+        let id = guard
+            .admit("1.1.1.1", demo::role("dental").unwrap(), now)
+            .unwrap();
+        Arc::new(guard.begin(&id, now).unwrap())
+    }
+
+    /// With `demo`, the call is that demo call instead of a harness's.
+    async fn harness_for(
+        fs: &firestore::FirestoreDb,
+        replies: Vec<(u64, &str)>,
+        demo: Option<Arc<demo::DemoCall>>,
+    ) -> Harness {
         let llm = Arc::new(FakeLlm {
             replies: std::sync::Mutex::new(
                 replies
@@ -2112,24 +2279,30 @@ mod turn_taking_e2e {
         let odb = OrgDb::new(fs, "org1").unwrap();
 
         let conv = conversation.clone();
+        let handoff = Arc::new(tokio::sync::Notify::new());
+        let demo_handoff = handoff.clone();
         let app = axum::Router::new().route(
             "/ws",
             get(move |ws: WebSocketUpgrade| {
                 let (state, conv, speech_rx, odb) =
                     (state.clone(), conv.clone(), speech_rx.clone(), odb.clone());
+                let (demo, demo_handoff) = (demo.clone(), demo_handoff.clone());
                 async move {
                     ws.on_upgrade(move |socket| async move {
                         let (sink, mut stream) = socket.split();
                         let org = Arc::new(OnceLock::new());
                         let _ = org.set(odb);
                         let eval = Arc::new(OnceLock::new());
-                        let _ = eval.set(Arc::new(EvalBridge::new(EvalSession {
-                            system_prompt: "You are a receptionist.".into(),
-                            current_date_time: "2026-06-10 09:30".into(),
-                            tools: vec![],
-                            greeting: None,
-                            model: None,
-                        })));
+                        let _ = eval.set(Arc::new(match demo {
+                            Some(call) => EvalBridge::for_demo(call),
+                            None => EvalBridge::new(EvalSession {
+                                system_prompt: "You are a receptionist.".into(),
+                                current_date_time: "2026-06-10 09:30".into(),
+                                tools: vec![],
+                                greeting: None,
+                                model: None,
+                            }),
+                        }));
                         let ctx = CallCtx {
                             state: state.clone(),
                             sink: Arc::new(Mutex::new(sink)),
@@ -2148,6 +2321,7 @@ mod turn_taking_e2e {
                             playback: Arc::new(Mutex::new(None)),
                             user_speaking: Arc::new(AtomicBool::new(false)),
                             consecutive_farewells: Arc::new(AtomicU32::new(0)),
+                            demo_handoff,
                             consecutive_failures: Arc::new(AtomicU32::new(0)),
                         };
                         // Inbound side, as in the Twilio task: mark echoes.
@@ -2180,6 +2354,7 @@ mod turn_taking_e2e {
             client,
             llm,
             conversation,
+            handoff,
         }
     }
 
@@ -2400,6 +2575,101 @@ mod turn_taking_e2e {
         h.say(SpeechEvent::TurnEnded("Hello?".into())).await;
         let (ev, _) = h.collect(400).await;
         assert_eq!(spoken(&ev), [FAILURE_GOODBYE]);
+
+        // 7. A demo call runs out of time before the onboarding offer was
+        //    made. The offer takes the floor: a reply that is playing is cut
+        //    short, and the model answers the caller with the offer in its
+        //    history.
+        let mut h = harness(&fs, vec![(0, LONG), (0, "Great, what is your name?")]).await;
+        h.say(SpeechEvent::TurnEnded("What are your hours?".into()))
+            .await;
+        h.collect(500).await;
+        h.handoff.notify_one();
+        let (ev, media) = h.collect(600).await;
+        assert_eq!(
+            kinds(&ev),
+            [
+                "clear",
+                "assistant_interrupted",
+                "assistant_text",
+                "clear",
+                "mark"
+            ],
+        );
+        assert_eq!(spoken(&ev), [demo::ONBOARDING_HANDOFF]);
+        assert!(media > 0, "the offer is spoken");
+        h.say(SpeechEvent::TurnStarted("Yes".into())).await;
+        h.say(SpeechEvent::TurnEnded("Yes, please.".into())).await;
+        let (ev, _) = h.collect(600).await;
+        assert_eq!(spoken(&ev), ["Great, what is your name?"]);
+        let last = h.llm.seen.lock().unwrap().last().unwrap().clone();
+        assert!(
+            matches!(&last[last.len() - 2..], [llm::Message::Assistant(offer), llm::Message::User(yes)]
+                if offer.starts_with("That's the end of the demo") && yes == "Yes, please."),
+            "{last:?}"
+        );
+
+        //    A reply still being prepared at that moment is dropped for it.
+        let mut h = harness(&fs, vec![(400, "We open at nine.")]).await;
+        h.say(SpeechEvent::TurnEnded("When do you open?".into()))
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        h.handoff.notify_one();
+        let (ev, _) = h.collect(1200).await;
+        assert_eq!(spoken(&ev), [demo::ONBOARDING_HANDOFF]);
+
+        // 8. A demo call whose model says goodbye without having made the
+        //    offer does not end: the offer follows the goodbye, and only the
+        //    goodbye after it hangs up.
+        let call = onboarding_demo_call();
+        let mut h = harness_for(
+            &fs,
+            vec![
+                (0, "You're all set. Goodbye! (end_call)"),
+                (0, "No problem. Goodbye! (end_call)"),
+            ],
+            Some(call.clone()),
+        )
+        .await;
+        h.say(SpeechEvent::TurnEnded("That's all, thanks.".into()))
+            .await;
+        let (ev, _) = h.collect(3200).await;
+        assert_eq!(
+            spoken(&ev),
+            ["You're all set. Goodbye!", demo::ONBOARDING_HANDOFF]
+        );
+        assert!(call.onboarding_offered());
+        h.say(SpeechEvent::TurnStarted("No".into())).await;
+        h.say(SpeechEvent::TurnEnded("No, thank you.".into())).await;
+        let (ev, _) = h.collect(600).await;
+        assert_eq!(spoken(&ev), ["No problem. Goodbye!"]);
+        // This time the stream is closed once the goodbye has played.
+        h.collect(2500).await;
+        assert!(
+            !matches!(h.client.next().await, Some(Ok(WsMsg::Text(_)))),
+            "the call ended"
+        );
+
+        //    A model that makes the offer itself is left to it.
+        let call = onboarding_demo_call();
+        let mut h = harness_for(
+            &fs,
+            vec![(0, "That was the demo. Would you like an onboarding call?")],
+            Some(call.clone()),
+        )
+        .await;
+        h.say(SpeechEvent::TurnEnded("That's all, thanks.".into()))
+            .await;
+        let (ev, _) = h.collect(500).await;
+        assert_eq!(spoken(&ev).len(), 1);
+        assert!(call.onboarding_offered());
+        assert!(
+            matches!(
+                call.at_time_limit(Instant::now()),
+                demo::AtTimeLimit::Extend(_)
+            ),
+            "no second offer at the time limit"
+        );
     }
 
     /// Throwaway credentials for the offline Firestore client; never used to

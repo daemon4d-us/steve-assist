@@ -1,0 +1,502 @@
+//! Onboarding requests from the landing-page demo.
+//!
+//! At the end of a demo call the agent offers an onboarding call with the
+//! team. A visitor who accepts gives a name, an email address or a phone
+//! number, a company name and a type of business; [`LeadMailer`] sends those
+//! to the team by email. Nothing is stored: the email is the record.
+//!
+//! The mailer speaks SMTP, so any mail service works. It is off unless
+//! `SMTP_HOST` is set, and without it the demo agent makes no offer.
+
+use std::time::Duration;
+
+use lettre::message::Mailbox;
+use lettre::message::header::ContentType;
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use serde_json::Value;
+
+/// Where onboarding requests go unless `LEADS_EMAIL_TO` says otherwise.
+pub const TEAM_ADDRESS: &str = "hello@creativecaptains.com";
+
+/// Longest one field of a request may be. The text comes from a stranger's
+/// speech by way of the model, so it is bounded before it is mailed.
+const MAX_FIELD_CHARS: usize = 200;
+
+/// How long one attempt to hand the email to the mail server may take. The
+/// caller is waiting on the line meanwhile.
+const SEND_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// What a visitor gave when asking for an onboarding call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lead {
+    pub name: String,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    pub company: String,
+    pub business_type: String,
+}
+
+/// One line of text: no control characters, single spaces, bounded length.
+fn clean(value: &Value) -> String {
+    let text = value.as_str().unwrap_or("");
+    let one_line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    one_line
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_FIELD_CHARS)
+        .collect()
+}
+
+/// An address the team could write to: `local@domain.tld`, nothing fancier.
+fn valid_email(email: &str) -> bool {
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    let plain = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._%+-".contains(c))
+    };
+    !local.is_empty()
+        && plain(local)
+        && plain(domain)
+        && domain
+            .split('.')
+            .all(|part| !part.is_empty() && !part.starts_with('-'))
+        && domain.split('.').count() >= 2
+        && email.parse::<lettre::Address>().is_ok()
+}
+
+impl Lead {
+    /// Read the arguments of the `request_onboarding_call` tool. The error is
+    /// written for the model: it says what to ask the caller for.
+    pub fn from_tool_input(input: &Value) -> Result<Self, String> {
+        let name = clean(&input["name"]);
+        let company = clean(&input["company"]);
+        let business_type = clean(&input["business_type"]);
+        // Spoken addresses arrive with stray spaces and capitals.
+        let email = clean(&input["email"]).replace(' ', "").to_lowercase();
+        let phone = clean(&input["phone"]);
+
+        let missing: Vec<&str> = [
+            ("the caller's name", name.is_empty()),
+            ("the company name", company.is_empty()),
+            ("the type of business", business_type.is_empty()),
+            (
+                "an email address or a phone number",
+                email.is_empty() && phone.is_empty(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(what, is_missing)| is_missing.then_some(what))
+        .collect();
+        if !missing.is_empty() {
+            return Err(format!("Still needed: {}. Ask for it.", missing.join(", ")));
+        }
+        if !email.is_empty() && !valid_email(&email) {
+            return Err(format!(
+                "\"{email}\" is not a complete email address. Ask the caller to spell it, or take a phone number instead."
+            ));
+        }
+        if !phone.is_empty() && phone.chars().filter(char::is_ascii_digit).count() < 7 {
+            return Err(format!(
+                "\"{phone}\" is too short for a phone number. Ask the caller to repeat it with the area code."
+            ));
+        }
+        Ok(Self {
+            name,
+            email: Some(email).filter(|e| !e.is_empty()),
+            phone: Some(phone).filter(|p| !p.is_empty()),
+            company,
+            business_type,
+        })
+    }
+
+    pub fn subject(&self) -> String {
+        format!("Onboarding call request: {} ({})", self.company, self.name)
+    }
+
+    /// The email's text. `source` says which demo call it came from.
+    pub fn body(&self, source: &str) -> String {
+        let or_none = |v: &Option<String>| v.clone().unwrap_or_else(|| "not given".to_string());
+        format!(
+            "A visitor asked for an onboarding call at the end of a demo call on the landing page.\n\
+             \n\
+             Name: {}\n\
+             Email: {}\n\
+             Phone: {}\n\
+             Company: {}\n\
+             Type of business: {}\n\
+             \n\
+             {source}\n\
+             Received: {}\n\
+             \n\
+             These details were taken by voice, so check the spelling.\n",
+            self.name,
+            or_none(&self.email),
+            or_none(&self.phone),
+            self.company,
+            self.business_type,
+            chrono::Utc::now()
+                .with_timezone(&chrono_tz::America::Los_Angeles)
+                .format("%A, %B %-d, %Y, %-I:%M %p %Z"),
+        )
+    }
+}
+
+/// A setting's value without the quotes someone put around it. An env file
+/// loaded by a shell or dotenv loses them, one loaded as a Kubernetes secret
+/// (`kubectl create secret --from-env-file`) keeps them as part of the value.
+fn unquote(value: &str) -> &str {
+    let v = value.trim();
+    for quote in ['"', '\''] {
+        if let Some(inner) = v
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+            && !inner.contains(quote)
+        {
+            return inner.trim();
+        }
+    }
+    v
+}
+
+/// `address` or `Name <address>`. Apostrophes around the name are dropped:
+/// they are not quoting in an email header and would be shown to the reader.
+fn parse_mailbox(value: &str) -> Result<Mailbox, String> {
+    let mailbox: Mailbox = unquote(value).parse().map_err(|e| format!("{e}"))?;
+    let name = mailbox
+        .name
+        .map(|n| n.trim().trim_matches('\'').trim().to_string())
+        .filter(|n| !n.is_empty());
+    Ok(Mailbox::new(name, mailbox.email))
+}
+
+/// Sends onboarding requests to the team.
+pub struct LeadMailer {
+    transport: AsyncSmtpTransport<Tokio1Executor>,
+    from: Mailbox,
+    to: Mailbox,
+}
+
+impl LeadMailer {
+    /// `None` when `SMTP_HOST` is unset: no email can be sent, so no
+    /// onboarding call is offered. Other mistakes in the settings stop the
+    /// server at start, where they are seen.
+    ///
+    /// - `SMTP_HOST`, `SMTP_PORT` (default 587): the mail server. Port 465
+    ///   means TLS from the first byte; any other port starts in the clear and
+    ///   must upgrade with STARTTLS.
+    /// - `SMTP_USERNAME`, `SMTP_PASSWORD`: the account to send as.
+    /// - `LEADS_EMAIL_FROM` (default `SMTP_USERNAME`) and `LEADS_EMAIL_TO`
+    ///   (default [`TEAM_ADDRESS`]).
+    pub fn from_env() -> Option<Self> {
+        let var = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| unquote(&v).to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let host = var("SMTP_HOST")?;
+        let port: u16 = var("SMTP_PORT").map_or(587, |p| {
+            p.parse()
+                .unwrap_or_else(|_| panic!("SMTP_PORT must be a port number, got {p:?}"))
+        });
+        let username = var("SMTP_USERNAME");
+        let from = var("LEADS_EMAIL_FROM")
+            .or_else(|| username.clone())
+            .expect("LEADS_EMAIL_FROM or SMTP_USERNAME must be set when SMTP_HOST is");
+        let from = parse_mailbox(&from)
+            .unwrap_or_else(|e| panic!("the sender address {from:?} is not valid: {e}"));
+        let to = var("LEADS_EMAIL_TO").unwrap_or_else(|| TEAM_ADDRESS.to_string());
+        let to = parse_mailbox(&to)
+            .unwrap_or_else(|e| panic!("LEADS_EMAIL_TO {to:?} is not valid: {e}"));
+
+        let builder = if port == 465 {
+            AsyncSmtpTransport::<Tokio1Executor>::relay(&host)
+        } else {
+            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)
+        }
+        .unwrap_or_else(|e| panic!("SMTP_HOST {host:?} cannot be used: {e}"));
+        let mut builder = builder.port(port).timeout(Some(SEND_TIMEOUT));
+        if let (Some(user), Some(password)) = (username, var("SMTP_PASSWORD")) {
+            builder = builder.credentials(Credentials::new(user, password));
+        }
+        tracing::info!("Onboarding requests go to {to} through {host}:{port}");
+        Some(Self {
+            transport: builder.build(),
+            from,
+            to,
+        })
+    }
+
+    /// A mailer for a server that takes mail without TLS or a login: a local
+    /// relay, or the fake server of a test.
+    pub fn unencrypted(host: &str, port: u16, from: &str, to: &str) -> Self {
+        Self {
+            transport: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
+                .port(port)
+                .timeout(Some(SEND_TIMEOUT))
+                .build(),
+            from: from.parse().expect("valid sender address"),
+            to: to.parse().expect("valid recipient address"),
+        }
+    }
+
+    /// Email one request to the team. Replying to it writes to the visitor,
+    /// when they gave an address.
+    pub async fn send(&self, lead: &Lead, source: &str) -> Result<(), String> {
+        let mut message = Message::builder()
+            .from(self.from.clone())
+            .to(self.to.clone())
+            .subject(lead.subject());
+        if let Some(reply_to) = lead
+            .email
+            .as_deref()
+            .and_then(|e| e.parse::<Mailbox>().ok())
+        {
+            message = message.reply_to(reply_to);
+        }
+        let message = message
+            .header(ContentType::TEXT_PLAIN)
+            .body(lead.body(source))
+            .map_err(|e| format!("could not build the email: {e}"))?;
+        match tokio::time::timeout(SEND_TIMEOUT, self.transport.send(message)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(format!("the mail server refused the email: {e}")),
+            Err(_) => Err("the mail server did not answer in time".to_string()),
+        }
+    }
+}
+
+/// A mail server for tests: takes one message without TLS and hands back
+/// what it was sent.
+#[cfg(test)]
+pub mod fake_smtp {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    /// Start the server. Returns its port and, once a message has been
+    /// delivered, everything the client sent.
+    pub async fn start() -> (u16, oneshot::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let (read, mut write) = socket.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let mut seen = String::new();
+            let mut in_data = false;
+            let _ = write.write_all(b"220 fake ESMTP\r\n").await;
+            while let Ok(Some(line)) = lines.next_line().await {
+                seen.push_str(&line);
+                seen.push('\n');
+                let upper = line.to_uppercase();
+                let reply: &[u8] = if in_data {
+                    if line != "." {
+                        continue;
+                    }
+                    in_data = false;
+                    b"250 queued\r\n"
+                } else if upper.starts_with("EHLO") {
+                    b"250-fake\r\n250 8BITMIME\r\n"
+                } else if upper.starts_with("DATA") {
+                    in_data = true;
+                    b"354 go ahead\r\n"
+                } else if upper.starts_with("QUIT") {
+                    let _ = write.write_all(b"221 bye\r\n").await;
+                    break;
+                } else {
+                    b"250 ok\r\n"
+                };
+                let _ = write.write_all(reply).await;
+                if reply.starts_with(b"250 queued") {
+                    break;
+                }
+            }
+            let _ = tx.send(seen);
+        });
+        (port, rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn full() -> Value {
+        json!({
+            "name": "Ana  Lopez",
+            "email": "Ana.Lopez @Example.com",
+            "phone": "626 555 0100",
+            "company": "Lopez Family Dental",
+            "business_type": "dental practice",
+        })
+    }
+
+    #[test]
+    fn a_complete_request_is_read_and_tidied() {
+        let lead = Lead::from_tool_input(&full()).unwrap();
+        assert_eq!(lead.name, "Ana Lopez");
+        assert_eq!(lead.email.as_deref(), Some("ana.lopez@example.com"));
+        assert_eq!(lead.phone.as_deref(), Some("626 555 0100"));
+        assert_eq!(
+            lead.subject(),
+            "Onboarding call request: Lopez Family Dental (Ana Lopez)"
+        );
+        let body = lead.body("Demo: Brightside Dental (call DEMOabc)");
+        for line in [
+            "Name: Ana Lopez",
+            "Email: ana.lopez@example.com",
+            "Phone: 626 555 0100",
+            "Company: Lopez Family Dental",
+            "Type of business: dental practice",
+            "Demo: Brightside Dental (call DEMOabc)",
+        ] {
+            assert!(body.contains(line), "{line} missing from:\n{body}");
+        }
+    }
+
+    #[test]
+    fn either_an_email_or_a_phone_number_is_enough() {
+        let mut input = full();
+        input["phone"] = Value::Null;
+        let lead = Lead::from_tool_input(&input).unwrap();
+        assert_eq!(lead.phone, None);
+        assert!(lead.body("x").contains("Phone: not given"));
+
+        let mut input = full();
+        input["email"] = json!("");
+        assert_eq!(Lead::from_tool_input(&input).unwrap().email, None);
+
+        input["phone"] = json!(" ");
+        let err = Lead::from_tool_input(&input).unwrap_err();
+        assert!(err.contains("an email address or a phone number"), "{err}");
+    }
+
+    #[test]
+    fn the_model_is_told_what_is_missing_or_wrong() {
+        let err =
+            Lead::from_tool_input(&json!({ "name": "Ana", "phone": "626 555 0100" })).unwrap_err();
+        assert!(err.contains("the company name"), "{err}");
+        assert!(err.contains("the type of business"), "{err}");
+        assert!(!err.contains("caller's name"), "{err}");
+        assert!(!err.contains("phone number"), "{err}");
+
+        for bad in [
+            "ana at example dot com",
+            "ana@",
+            "@example.com",
+            "ana@example",
+            "ana@exa mple..com",
+            "ana@example.com, boss@example.com",
+            "ana@example.com\nBcc: x@example.com",
+        ] {
+            let mut input = full();
+            input["email"] = json!(bad);
+            let err = Lead::from_tool_input(&input).unwrap_err();
+            assert!(err.contains("email address"), "{bad}: {err}");
+        }
+
+        let mut input = full();
+        input["phone"] = json!("555");
+        assert!(Lead::from_tool_input(&input).unwrap_err().contains("phone"));
+    }
+
+    #[test]
+    fn fields_are_one_bounded_line_each() {
+        let mut input = full();
+        input["company"] = json!(format!("Acme\r\nSubject: spam {}", "x".repeat(500)));
+        let lead = Lead::from_tool_input(&input).unwrap();
+        assert!(!lead.company.contains(['\r', '\n']));
+        assert_eq!(lead.company.chars().count(), MAX_FIELD_CHARS);
+        assert!(!lead.subject().contains('\n'));
+    }
+
+    #[test]
+    fn sender_settings_may_be_quoted_the_way_env_files_quote() {
+        let plain = "Creative Captains <hello@creativecaptains.com>";
+        for written in [
+            plain,
+            "\"Creative Captains <hello@creativecaptains.com>\"",
+            // As a Kubernetes secret keeps it, quotes and all.
+            "\"'Creative Captains' <hello@creativecaptains.com>\"",
+            "'Creative Captains' <hello@creativecaptains.com>",
+            "  \"Creative Captains\" <hello@creativecaptains.com> ",
+        ] {
+            let m = parse_mailbox(written).unwrap_or_else(|e| panic!("{written}: {e}"));
+            assert_eq!(m.name.as_deref(), Some("Creative Captains"), "{written}");
+            assert_eq!(m.email.to_string(), "hello@creativecaptains.com");
+        }
+        let bare = parse_mailbox("'hello@creativecaptains.com'").unwrap();
+        assert_eq!(bare.name, None);
+        assert!(parse_mailbox("Creative Captains").is_err());
+        assert_eq!(unquote("\"p@ss'word\""), "p@ss'word");
+        assert_eq!(unquote("it's"), "it's");
+    }
+
+    #[tokio::test]
+    async fn a_request_is_mailed_to_the_team() {
+        let (port, received) = fake_smtp::start().await;
+        let mailer = LeadMailer::unencrypted("127.0.0.1", port, "agent@example.test", TEAM_ADDRESS);
+        let lead = Lead::from_tool_input(&full()).unwrap();
+        mailer.send(&lead, "Demo: Brightside Dental").await.unwrap();
+
+        let seen = received.await.unwrap();
+        assert!(
+            seen.contains("RCPT TO:<hello@creativecaptains.com>"),
+            "{seen}"
+        );
+        assert!(seen.contains("MAIL FROM:<agent@example.test>"), "{seen}");
+        assert!(seen.contains("Reply-To: ana.lopez@example.com"), "{seen}");
+        assert!(
+            seen.contains("Subject: Onboarding call request: Lopez Family Dental (Ana Lopez)"),
+            "{seen}"
+        );
+        assert!(seen.contains("Type of business: dental practice"), "{seen}");
+    }
+
+    /// Sends one marked test request through the mail server named by the
+    /// `SMTP_*` settings, to `LEADS_EMAIL_TO`:
+    /// `cargo test live_smtp -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_smtp_send() {
+        dotenvy::dotenv().ok();
+        let mailer = LeadMailer::from_env().expect("SMTP_HOST");
+        let lead = Lead::from_tool_input(&json!({
+            "name": "Test Caller (please ignore)",
+            "email": "test@example.com",
+            "phone": "626 555 0100",
+            "company": "Test Company",
+            "business_type": "test of the demo's onboarding email",
+        }))
+        .unwrap();
+        mailer
+            .send(&lead, "Demo: none, sent by the live_smtp_send test")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_mail_server_that_is_down_is_an_error_not_a_hang() {
+        // Nothing listens on this port once the listener is dropped.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mailer = LeadMailer::unencrypted("127.0.0.1", port, "agent@example.test", TEAM_ADDRESS);
+        let lead = Lead::from_tool_input(&full()).unwrap();
+        assert!(mailer.send(&lead, "x").await.is_err());
+    }
+}

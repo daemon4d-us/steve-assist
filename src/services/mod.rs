@@ -10,6 +10,7 @@ pub mod elevenlabs;
 pub mod eval_mode;
 pub mod google_calendar;
 pub mod google_stt;
+pub mod leads;
 pub mod llm;
 pub mod scheduler;
 pub mod speech;
