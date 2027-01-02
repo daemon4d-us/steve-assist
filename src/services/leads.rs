@@ -72,10 +72,89 @@ fn valid_email(email: &str) -> bool {
         && email.parse::<lettre::Address>().is_ok()
 }
 
+/// Why what a visitor gave does not make a request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LeadError {
+    /// Fields that were left out.
+    Missing(Vec<Field>),
+    /// The email address is not one the team could write to.
+    Email(String),
+    /// The phone number is too short to be one.
+    Phone(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Field {
+    Name,
+    Company,
+    BusinessType,
+    /// An email address or a phone number: one of the two is enough.
+    Contact,
+}
+
+impl LeadError {
+    /// For the model on a demo call: what to ask the caller for.
+    pub fn for_model(&self) -> String {
+        match self {
+            Self::Missing(fields) => {
+                let names: Vec<&str> = fields
+                    .iter()
+                    .map(|f| match f {
+                        Field::Name => "the caller's name",
+                        Field::Company => "the company name",
+                        Field::BusinessType => "the type of business",
+                        Field::Contact => "an email address or a phone number",
+                    })
+                    .collect();
+                format!("Still needed: {}. Ask for it.", names.join(", "))
+            }
+            Self::Email(email) => format!(
+                "\"{email}\" is not a complete email address. Ask the caller to spell it, or take a phone number instead."
+            ),
+            Self::Phone(phone) => format!(
+                "\"{phone}\" is too short for a phone number. Ask the caller to repeat it with the area code."
+            ),
+        }
+    }
+
+    /// For a visitor filling in the form on the landing page.
+    pub fn for_visitor(&self) -> String {
+        match self {
+            Self::Missing(fields) => {
+                let names: Vec<&str> = fields
+                    .iter()
+                    .map(|f| match f {
+                        Field::Name => "your name",
+                        Field::Company => "your company's name",
+                        Field::BusinessType => "your type of business",
+                        Field::Contact => "an email address or a phone number",
+                    })
+                    .collect();
+                format!("Please add {}.", names.join(", "))
+            }
+            Self::Email(_) => "That email address does not look complete. Please check it.".into(),
+            Self::Phone(_) => {
+                "That phone number looks too short. Please include the area code.".into()
+            }
+        }
+    }
+}
+
+/// Where a request came from, for the team reading the email.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LeadSource<'a> {
+    /// Taken by the agent at the end of a demo call.
+    DemoCall { business: &'a str, call_id: &'a str },
+    /// Typed into the form on the landing page.
+    Form,
+}
+
 impl Lead {
-    /// Read the arguments of the `request_onboarding_call` tool. The error is
-    /// written for the model: it says what to ask the caller for.
-    pub fn from_tool_input(input: &Value) -> Result<Self, String> {
+    /// Read a request from JSON with the fields `name`, `email`, `phone`,
+    /// `company` and `business_type`: the arguments of the
+    /// `request_onboarding_call` tool, and what the landing page's form
+    /// posts.
+    pub fn parse(input: &Value) -> Result<Self, LeadError> {
         let name = clean(&input["name"]);
         let company = clean(&input["company"]);
         let business_type = clean(&input["business_type"]);
@@ -83,30 +162,23 @@ impl Lead {
         let email = clean(&input["email"]).replace(' ', "").to_lowercase();
         let phone = clean(&input["phone"]);
 
-        let missing: Vec<&str> = [
-            ("the caller's name", name.is_empty()),
-            ("the company name", company.is_empty()),
-            ("the type of business", business_type.is_empty()),
-            (
-                "an email address or a phone number",
-                email.is_empty() && phone.is_empty(),
-            ),
+        let missing: Vec<Field> = [
+            (Field::Name, name.is_empty()),
+            (Field::Company, company.is_empty()),
+            (Field::BusinessType, business_type.is_empty()),
+            (Field::Contact, email.is_empty() && phone.is_empty()),
         ]
         .into_iter()
-        .filter_map(|(what, is_missing)| is_missing.then_some(what))
+        .filter_map(|(field, is_missing)| is_missing.then_some(field))
         .collect();
         if !missing.is_empty() {
-            return Err(format!("Still needed: {}. Ask for it.", missing.join(", ")));
+            return Err(LeadError::Missing(missing));
         }
         if !email.is_empty() && !valid_email(&email) {
-            return Err(format!(
-                "\"{email}\" is not a complete email address. Ask the caller to spell it, or take a phone number instead."
-            ));
+            return Err(LeadError::Email(email));
         }
         if !phone.is_empty() && phone.chars().filter(char::is_ascii_digit).count() < 7 {
-            return Err(format!(
-                "\"{phone}\" is too short for a phone number. Ask the caller to repeat it with the area code."
-            ));
+            return Err(LeadError::Phone(phone));
         }
         Ok(Self {
             name,
@@ -117,15 +189,33 @@ impl Lead {
         })
     }
 
+    /// [`Lead::parse`] for the demo agent's tool. The error is written for
+    /// the model: it says what to ask the caller for.
+    pub fn from_tool_input(input: &Value) -> Result<Self, String> {
+        Self::parse(input).map_err(|e| e.for_model())
+    }
+
     pub fn subject(&self) -> String {
         format!("Onboarding call request: {} ({})", self.company, self.name)
     }
 
-    /// The email's text. `source` says which demo call it came from.
-    pub fn body(&self, source: &str) -> String {
+    /// The email's text.
+    pub fn body(&self, source: LeadSource) -> String {
         let or_none = |v: &Option<String>| v.clone().unwrap_or_else(|| "not given".to_string());
+        let (intro, origin, note) = match source {
+            LeadSource::DemoCall { business, call_id } => (
+                "A visitor asked for an onboarding call at the end of a demo call on the landing page.",
+                format!("Demo: {business} (call DEMO{call_id})"),
+                "These details were taken by voice, so check the spelling.",
+            ),
+            LeadSource::Form => (
+                "A visitor asked for an onboarding call with the form on the landing page.",
+                "Source: the request form".to_string(),
+                "The visitor typed these details.",
+            ),
+        };
         format!(
-            "A visitor asked for an onboarding call at the end of a demo call on the landing page.\n\
+            "{intro}\n\
              \n\
              Name: {}\n\
              Email: {}\n\
@@ -133,10 +223,10 @@ impl Lead {
              Company: {}\n\
              Type of business: {}\n\
              \n\
-             {source}\n\
+             {origin}\n\
              Received: {}\n\
              \n\
-             These details were taken by voice, so check the spelling.\n",
+             {note}\n",
             self.name,
             or_none(&self.email),
             or_none(&self.phone),
@@ -250,7 +340,7 @@ impl LeadMailer {
 
     /// Email one request to the team. Replying to it writes to the visitor,
     /// when they gave an address.
-    pub async fn send(&self, lead: &Lead, source: &str) -> Result<(), String> {
+    pub async fn send(&self, lead: &Lead, source: LeadSource<'_>) -> Result<(), String> {
         let mut message = Message::builder()
             .from(self.from.clone())
             .to(self.to.clone())
@@ -354,7 +444,10 @@ mod tests {
             lead.subject(),
             "Onboarding call request: Lopez Family Dental (Ana Lopez)"
         );
-        let body = lead.body("Demo: Brightside Dental (call DEMOabc)");
+        let body = lead.body(LeadSource::DemoCall {
+            business: "Brightside Dental",
+            call_id: "abc",
+        });
         for line in [
             "Name: Ana Lopez",
             "Email: ana.lopez@example.com",
@@ -373,7 +466,13 @@ mod tests {
         input["phone"] = Value::Null;
         let lead = Lead::from_tool_input(&input).unwrap();
         assert_eq!(lead.phone, None);
-        assert!(lead.body("x").contains("Phone: not given"));
+        let typed = lead.body(LeadSource::Form);
+        assert!(typed.contains("Phone: not given"));
+        assert!(
+            typed.contains("with the form on the landing page"),
+            "{typed}"
+        );
+        assert!(!typed.contains("by voice"), "{typed}");
 
         let mut input = full();
         input["email"] = json!("");
@@ -414,6 +513,27 @@ mod tests {
     }
 
     #[test]
+    fn a_visitor_is_told_what_to_fix_in_plain_words() {
+        let err = Lead::parse(&json!({ "name": "Ana", "company": "Lopez Auto" })).unwrap_err();
+        assert_eq!(
+            err,
+            LeadError::Missing(vec![Field::BusinessType, Field::Contact])
+        );
+        assert_eq!(
+            err.for_visitor(),
+            "Please add your type of business, an email address or a phone number."
+        );
+        let mut input = full();
+        input["email"] = json!("ana@example");
+        assert!(
+            Lead::parse(&input)
+                .unwrap_err()
+                .for_visitor()
+                .contains("email address")
+        );
+    }
+
+    #[test]
     fn fields_are_one_bounded_line_each() {
         let mut input = full();
         input["company"] = json!(format!("Acme\r\nSubject: spam {}", "x".repeat(500)));
@@ -450,7 +570,7 @@ mod tests {
         let (port, received) = fake_smtp::start().await;
         let mailer = LeadMailer::unencrypted("127.0.0.1", port, "agent@example.test", TEAM_ADDRESS);
         let lead = Lead::from_tool_input(&full()).unwrap();
-        mailer.send(&lead, "Demo: Brightside Dental").await.unwrap();
+        mailer.send(&lead, LeadSource::Form).await.unwrap();
 
         let seen = received.await.unwrap();
         assert!(
@@ -482,10 +602,7 @@ mod tests {
             "business_type": "test of the demo's onboarding email",
         }))
         .unwrap();
-        mailer
-            .send(&lead, "Demo: none, sent by the live_smtp_send test")
-            .await
-            .unwrap();
+        mailer.send(&lead, LeadSource::Form).await.unwrap();
     }
 
     #[tokio::test]
@@ -497,6 +614,6 @@ mod tests {
         };
         let mailer = LeadMailer::unencrypted("127.0.0.1", port, "agent@example.test", TEAM_ADDRESS);
         let lead = Lead::from_tool_input(&full()).unwrap();
-        assert!(mailer.send(&lead, "x").await.is_err());
+        assert!(mailer.send(&lead, LeadSource::Form).await.is_err());
     }
 }

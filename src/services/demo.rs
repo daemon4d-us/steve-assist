@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 
 use crate::services::db::AgentProfile;
 use crate::services::eval_mode::{EvalSession, EvalTool};
-use crate::services::leads::{Lead, LeadMailer, TEAM_ADDRESS};
+use crate::services::leads::{Lead, LeadMailer, LeadSource, TEAM_ADDRESS};
 
 /// The custom parameter of the `start` event that carries the demo token.
 pub const TOKEN_PARAM: &str = "demoToken";
@@ -568,8 +568,11 @@ impl DemoCall {
         if o.sent.load(Ordering::SeqCst) >= MAX_REQUESTS_PER_CALL {
             return json!({ "sent": true, "note": "The request was already sent. Say goodbye and end the call." });
         }
-        let source = format!("Demo: {} (call DEMO{})", self.role.business, self.id);
-        match o.mailer.send(&lead, &source).await {
+        let source = LeadSource::DemoCall {
+            business: self.role.business,
+            call_id: &self.id,
+        };
+        match o.mailer.send(&lead, source).await {
             Ok(()) => {
                 o.sent.fetch_add(1, Ordering::SeqCst);
                 tracing::info!("Onboarding request of demo call {} sent", self.id);
@@ -802,6 +805,12 @@ pub struct DemoLimits {
     /// Extra time a call gets past `max_call` for the onboarding offer
     /// (`DEMO_ONBOARDING_SECONDS`). Only used when the offer is made at all.
     pub onboarding: Duration,
+    /// Onboarding requests one address may send with the landing page's form
+    /// per hour (`DEMO_REQUESTS_PER_IP_HOUR`).
+    pub requests_per_ip_hour: usize,
+    /// Onboarding requests the form takes per day, all visitors
+    /// (`DEMO_REQUESTS_PER_DAY`): the most email it can cause.
+    pub requests_per_day: usize,
 }
 
 impl Default for DemoLimits {
@@ -816,6 +825,8 @@ impl Default for DemoLimits {
             daily_seconds: 2 * 3600,
             proxy_hops: 1,
             onboarding: Duration::from_secs(120),
+            requests_per_ip_hour: 3,
+            requests_per_day: 100,
         }
     }
 }
@@ -851,6 +862,8 @@ impl DemoLimits {
             daily_seconds: var("DEMO_DAILY_SECONDS", d.daily_seconds),
             proxy_hops: var("DEMO_PROXY_HOPS", d.proxy_hops),
             onboarding: Duration::from_secs(var("DEMO_ONBOARDING_SECONDS", d.onboarding.as_secs())),
+            requests_per_ip_hour: var("DEMO_REQUESTS_PER_IP_HOUR", d.requests_per_ip_hour),
+            requests_per_day: var("DEMO_REQUESTS_PER_DAY", d.requests_per_day),
         })
     }
 }
@@ -872,6 +885,8 @@ struct IpUse {
     starts: VecDeque<Instant>,
     /// (when it ended, seconds) for each call of the last 24 hours.
     used: VecDeque<(Instant, u64)>,
+    /// When each onboarding request of the last 24 hours was sent with the form.
+    requests: VecDeque<Instant>,
 }
 
 struct Pending {
@@ -888,6 +903,9 @@ struct GuardState {
     active: usize,
     /// (when it ended, seconds) for every call of the last 24 hours.
     used: VecDeque<(Instant, u64)>,
+    /// When each onboarding request of the last 24 hours was sent with the
+    /// form, all visitors.
+    requests: VecDeque<Instant>,
 }
 
 impl GuardState {
@@ -897,6 +915,9 @@ impl GuardState {
         while self.used.front().is_some_and(|(t, _)| !fresh(*t)) {
             self.used.pop_front();
         }
+        while self.requests.front().is_some_and(|t| !fresh(*t)) {
+            self.requests.pop_front();
+        }
         self.ips.retain(|_, u| {
             while u.starts.front().is_some_and(|t| !fresh(*t)) {
                 u.starts.pop_front();
@@ -904,7 +925,10 @@ impl GuardState {
             while u.used.front().is_some_and(|(t, _)| !fresh(*t)) {
                 u.used.pop_front();
             }
-            !u.starts.is_empty() || !u.used.is_empty()
+            while u.requests.front().is_some_and(|t| !fresh(*t)) {
+                u.requests.pop_front();
+            }
+            !u.starts.is_empty() || !u.used.is_empty() || !u.requests.is_empty()
         });
     }
 }
@@ -1023,6 +1047,51 @@ impl DemoGuard {
             },
         );
         Ok(id)
+    }
+
+    /// Sends onboarding requests to the team, when the server can.
+    pub fn mailer(&self) -> Option<&Arc<LeadMailer>> {
+        self.mailer.as_ref()
+    }
+
+    /// Ask to send one onboarding request from `ip` with the landing page's
+    /// form. The form is public and every request is an email to the team,
+    /// so an address gets a few an hour and all visitors together a fixed
+    /// number a day.
+    pub fn admit_request(&self, ip: &str, now: Instant) -> Result<(), Denied> {
+        let l = &self.limits;
+        let mut s = self.state.lock().expect("demo guard lock");
+        s.prune(now);
+        if s.requests.len() >= l.requests_per_day {
+            return Err(Denied::BudgetSpent);
+        }
+        let last_hour: Vec<Instant> = s
+            .ips
+            .get(ip)
+            .map(|u| {
+                u.requests
+                    .iter()
+                    .copied()
+                    .filter(|t| now.saturating_duration_since(*t) < HOUR)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if last_hour.len() >= l.requests_per_ip_hour {
+            let oldest = last_hour.first().copied().unwrap_or(now);
+            return Err(Denied::RateLimited(
+                HOUR.saturating_sub(now.saturating_duration_since(oldest)),
+            ));
+        }
+        if !s.ips.contains_key(ip) && s.ips.len() >= MAX_TRACKED_ADDRESSES {
+            return Err(Denied::Busy);
+        }
+        s.ips
+            .entry(ip.to_string())
+            .or_default()
+            .requests
+            .push_back(now);
+        s.requests.push_back(now);
+        Ok(())
     }
 
     /// The stream of an admitted call has opened. Each id works once.
@@ -1475,6 +1544,33 @@ mod tests {
             call("dental").before_hang_up("Goodbye!", now),
             BeforeHangUp::Allow
         );
+    }
+
+    #[test]
+    fn the_request_form_is_limited_by_address_and_by_day() {
+        let g = guard(DemoLimits {
+            requests_per_day: 5,
+            ..DemoLimits::default()
+        });
+        let t0 = Instant::now();
+        let min = |m: u64| t0 + Duration::from_secs(m * 60);
+        for m in 0..3 {
+            assert_eq!(g.admit_request("1.2.3.4", min(m)), Ok(()));
+        }
+        assert_eq!(
+            g.admit_request("1.2.3.4", min(10)),
+            Err(Denied::RateLimited(Duration::from_secs(50 * 60)))
+        );
+        // Someone else may, and the hour passes. Demo calls are counted apart.
+        assert_eq!(g.admit_request("5.6.7.8", min(10)), Ok(()));
+        assert!(g.admit("1.2.3.4", dental(), min(10)).is_ok());
+        assert_eq!(g.admit_request("1.2.3.4", min(61)), Ok(()));
+        // Five today, whoever sent them; tomorrow there is room again.
+        assert_eq!(
+            g.admit_request("9.9.9.9", min(62)),
+            Err(Denied::BudgetSpent)
+        );
+        assert_eq!(g.admit_request("9.9.9.9", t0 + DAY + HOUR), Ok(()));
     }
 
     #[test]
