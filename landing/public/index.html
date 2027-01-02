@@ -158,6 +158,38 @@
   @media (prefers-color-scheme: dark) { .demo-error { color: #ff8f80; } }
   .demo-note { font-size: 12.5px; color: var(--ink-soft); margin: 12px 0 0; }
 
+  dialog.onboard {
+    width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow-y: auto;
+    padding: 28px; border: 1px solid var(--line); border-radius: 26px;
+    background: var(--card); color: var(--ink); box-shadow: 0 24px 60px rgba(20, 33, 61, 0.28);
+  }
+  dialog.onboard::backdrop { background: rgba(14, 22, 41, 0.55); }
+  .onboard-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+  .onboard h2 { font-size: 1.6rem; margin: 0 0 8px; }
+  .onboard p { margin: 0 0 18px; color: var(--ink-soft); font-size: 15.5px; }
+  .onboard-close {
+    font: inherit; font-size: 26px; line-height: 1; cursor: pointer; flex: none;
+    width: 36px; height: 36px; border-radius: 50%; border: 0; background: transparent; color: var(--ink-soft);
+  }
+  .onboard-close:hover { color: var(--ink); background: var(--paper); }
+  .onboard label { display: block; font-size: 14px; font-weight: 650; margin: 0 0 14px; }
+  .onboard label small { font-weight: 400; color: var(--ink-soft); }
+  .onboard input {
+    display: block; width: 100%; margin-top: 6px; padding: 11px 14px;
+    font: inherit; font-size: 16px; color: var(--ink);
+    background: var(--paper); border: 1.5px solid var(--line); border-radius: 12px;
+  }
+  .onboard input:focus { outline: 2px solid var(--gold); outline-offset: 1px; border-color: var(--gold); }
+  .onboard-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .onboard-trap { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+  .onboard-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 6px; }
+  .onboard button.btn { font: inherit; font-weight: 650; cursor: pointer; }
+  .onboard-actions button:disabled { opacity: 0.6; cursor: default; transform: none; box-shadow: none; }
+  .onboard .demo-error a { color: inherit; }
+  .onboard-done { text-align: center; padding: 12px 0 4px; }
+  .onboard-done p { margin-bottom: 22px; }
+  @media (max-width: 520px) { .onboard-pair { grid-template-columns: 1fr; gap: 0; } dialog.onboard { padding: 22px; } }
+
   .closing { text-align: center; }
   .closing .panel { background: #14213d; color: #f7f4ee; border-radius: 28px; padding: 64px 28px; }
   .closing h2 { color: #f7f4ee; }
@@ -190,7 +222,7 @@
       <a href="#what">What it does</a>
       <a href="#how">How it works</a>
       <a href="#tested">How we test it</a>
-      <a class="btn small" href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Request access</a>
+      <a class="btn small" data-onboard href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Request access</a>
     </nav>
   </header>
 
@@ -202,7 +234,7 @@
         <p class="lede">It picks up your business line, talks with the caller like a person would, books the meeting and remembers them the next time they call.</p>
         <div class="cta-row">
           <a class="btn" href="#try">Talk to it now</a>
-          <a class="btn ghost" href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Request early access</a>
+          <a class="btn ghost" data-onboard href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Request early access</a>
         </div>
         <p class="fine">Try a call from your browser, no sign-up. Now in early access: we set up each business by hand.</p>
       </div>
@@ -266,7 +298,7 @@
             <div class="demo-actions">
               <button type="button" class="btn" id="demo-start">Start the call</button>
               <button type="button" class="btn ghost" id="demo-end" hidden>End call</button>
-              <a class="textlink" id="demo-cta" hidden href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Get this on your own line</a>
+              <a class="textlink" id="demo-cta" hidden data-onboard href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Get this on your own line</a>
             </div>
             <p class="demo-error" id="demo-error" role="alert" hidden></p>
           </div>
@@ -351,7 +383,7 @@
       <div class="panel">
         <h2>Put a Chief Pickup Officer on your line</h2>
         <p>Tell us about your business and how your phone is answered today. We'll set up a number you can call and try.</p>
-        <a class="btn" href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Request early access</a>
+        <a class="btn" data-onboard href="mailto:hello@creativecaptains.com?subject=Chief%20Pickup%20Officer%20early%20access">Request early access</a>
       </div>
     </section>
   </main>
@@ -362,6 +394,138 @@
   </footer>
 
 </div>
+
+<dialog class="onboard" id="onboard" aria-labelledby="onboard-title">
+  <div class="onboard-head">
+    <h2 id="onboard-title">Request access</h2>
+    <button type="button" class="onboard-close" id="onboard-close" aria-label="Close">&times;</button>
+  </div>
+  <form id="onboard-form" novalidate>
+    <p>Tell us about your business. We'll get in touch to book an onboarding call and set up your account with a real phone number.</p>
+    <label>Your name
+      <input type="text" name="name" autocomplete="name" maxlength="200" required>
+    </label>
+    <div class="onboard-pair">
+      <label>Email
+        <input type="email" name="email" autocomplete="email" maxlength="200" inputmode="email">
+      </label>
+      <label>Phone <small>(either one is enough)</small>
+        <input type="tel" name="phone" autocomplete="tel" maxlength="200">
+      </label>
+    </div>
+    <label>Company name
+      <input type="text" name="company" autocomplete="organization" maxlength="200" required>
+    </label>
+    <label>Type of business
+      <input type="text" name="business_type" maxlength="200" placeholder="Dental practice, plumber, restaurant…" required>
+    </label>
+    <div class="onboard-trap" aria-hidden="true">
+      <label>Website <input type="text" name="website" tabindex="-1" autocomplete="off"></label>
+    </div>
+    <p class="demo-error" id="onboard-error" role="alert" hidden></p>
+    <div class="onboard-actions">
+      <button type="submit" class="btn" id="onboard-send">Send request</button>
+      <button type="button" class="btn ghost" id="onboard-cancel">Cancel</button>
+    </div>
+  </form>
+  <div class="onboard-done" id="onboard-done" hidden>
+    <p><strong>Thank you. Your request is with our team.</strong><br>We'll be in touch shortly to schedule your onboarding call.</p>
+    <button type="button" class="btn" id="onboard-ok">Done</button>
+  </div>
+</dialog>
+
+<script>
+// Request form: the "Request access" links open it and it posts to
+// POST /demo/onboarding, which emails the team. Where the browser has no
+// <dialog>, the links stay what they are: mailto links.
+(function () {
+  var local = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+  var API = local ? "http://localhost:8080" : "https://steve-nb.creativecaptains.com";
+  var TEAM = "hello@creativecaptains.com";
+  var dialog = document.getElementById("onboard"), form = document.getElementById("onboard-form");
+  if (!dialog || !form || typeof dialog.showModal !== "function" || !window.fetch) return;
+  var done = document.getElementById("onboard-done"), error = document.getElementById("onboard-error");
+  var sendBtn = document.getElementById("onboard-send");
+  var sending = false;
+
+  // The message, with the team's address in it turned into a link.
+  function showError(text) {
+    error.textContent = "";
+    error.hidden = !text;
+    if (!text) return;
+    var parts = text.split(TEAM);
+    parts.forEach(function (part, i) {
+      if (i) {
+        var a = document.createElement("a");
+        a.href = "mailto:" + TEAM; a.textContent = TEAM;
+        error.appendChild(a);
+      }
+      error.appendChild(document.createTextNode(part));
+    });
+  }
+  function value(name) { return form.elements[name].value.trim(); }
+  function invalid(name, message) {
+    showError(message);
+    form.elements[name].focus();
+    return false;
+  }
+  function check() {
+    if (!value("name")) return invalid("name", "Please add your name.");
+    if (!value("email") && !value("phone")) return invalid("email", "Please add an email address or a phone number.");
+    if (value("email") && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value("email"))) return invalid("email", "That email address does not look complete. Please check it.");
+    if (value("phone") && value("phone").replace(/\D/g, "").length < 7) return invalid("phone", "That phone number looks too short. Please include the area code.");
+    if (!value("company")) return invalid("company", "Please add your company's name.");
+    if (!value("business_type")) return invalid("business_type", "Please add your type of business.");
+    return true;
+  }
+  function setSending(on) {
+    sending = on;
+    sendBtn.disabled = on;
+    sendBtn.textContent = on ? "Sending…" : "Send request";
+  }
+  function open(e) {
+    e.preventDefault();
+    if (dialog.open) return;
+    if (!done.hidden) { form.reset(); done.hidden = true; form.hidden = false; }
+    showError("");
+    dialog.showModal();
+    form.elements.name.focus();
+  }
+  function close() { if (dialog.open) dialog.close(); }
+
+  form.addEventListener("submit", function (e) {
+    e.preventDefault();
+    if (sending || !check()) return;
+    showError("");
+    setSending(true);
+    var body = {};
+    ["name", "email", "phone", "company", "business_type", "website"].forEach(function (k) { body[k] = value(k); });
+    fetch(API + "/demo/onboarding", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (!res.ok || !data.sent) throw { message: data.message };
+        });
+      })
+      .then(function () {
+        form.hidden = true; done.hidden = false;
+        document.getElementById("onboard-ok").focus();
+      })
+      .catch(function (err) {
+        showError((err && err.message) || "Your request could not be sent. Please try again, or write to " + TEAM + ".");
+      })
+      .then(function () { setSending(false); });
+  });
+
+  [].forEach.call(document.querySelectorAll("[data-onboard]"), function (link) { link.addEventListener("click", open); });
+  ["onboard-close", "onboard-cancel", "onboard-ok"].forEach(function (id) { document.getElementById(id).addEventListener("click", close); });
+  // A click on the backdrop lands on the dialog element, outside its box.
+  dialog.addEventListener("click", function (e) {
+    if (e.target !== dialog) return;
+    var r = dialog.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) close();
+  });
+})();
+</script>
 <script>
 // Demo call: the browser speaks the same media-stream protocol a phone call
 // does (8 kHz mu-law in JSON frames), with a token from POST /demo/session.

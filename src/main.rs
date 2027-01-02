@@ -165,6 +165,7 @@ async fn main() {
         .unwrap_or_default();
     let demo_routes = Router::new()
         .route("/demo/session", post(handlers::demo::create_session))
+        .route("/demo/onboarding", post(handlers::demo::request_onboarding))
         .with_state(state.clone())
         .layer(
             CorsLayer::new()

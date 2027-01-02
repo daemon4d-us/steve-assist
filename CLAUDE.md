@@ -31,6 +31,7 @@ Caller → Twilio (PSTN) → Axum Server (Rust/Tokio)
                               ├── POST /incoming-call → routes the dialed number to an organization,
                               │                         TwiML <Connect><Stream> + caller phone + signed stream token
                               ├── POST /demo/session → landing-page demo: limits by address, signed demo token
+                              ├── POST /demo/onboarding → landing-page request form: emails the team
                               └── WS /media-stream → verifies the token, then bidirectional audio
                                     ├── Deepgram Flux STT (turn events, μ-law 8kHz); Nova or GCP STT as fallbacks
                                     ├── Firestore (caller lookup, session/message persistence, memories)
@@ -95,6 +96,7 @@ Visitors of the landing page (`landing/public/index.html`, Firebase Hosting, `pi
 - The visitor's address is the entry `DEMO_PROXY_HOPS` from the end of `X-Forwarded-For` (1 = the edge Caddy); anything further left is client-supplied and ignored. Both the session request and the WebSocket must carry an allowed `Origin`.
 - The route has its own CORS layer for `DEMO_ORIGINS`; the dashboard's CORS layer does not cover it.
 - **Onboarding offer** (off unless `SMTP_HOST` is set): the agent ends each demo call by stepping out of the role and offering an onboarding call with the team. It collects a name, an email address or phone number, the company and the type of business, and the `request_onboarding_call` tool (`DemoCall::request_onboarding`) emails them to `LEADS_EMAIL_TO` (default `hello@creativecaptains.com`) over SMTP (`services/leads.rs`, `LeadMailer`). The email is the only record; a request that could not be sent is logged in full and the caller is told to write in. The server, not the model, guarantees the offer: a goodbye before it is followed by a fixed line (`ONBOARDING_HANDOFF`, `DemoCall::before_hang_up`), and a call that reaches its time limit without it gets that line and up to `DEMO_ONBOARDING_SECONDS` (120) more (`DemoCall::at_time_limit`; the page is sent `demo_extended`). So a call can last `DemoGuard::longest_call()`, which is what the daily budget reserves per line.
+- **Request form**: the page's "Request access" links open a form (a `<dialog>`; without JavaScript they remain `mailto:` links) that posts the same fields to `POST /demo/onboarding` (`handlers/demo.rs`), which sends the same email through the same `LeadMailer` (`LeadSource::Form`). It is the second public endpoint and shares the demo's origin check, CORS layer and address rule, with limits of its own (`DemoGuard::admit_request`): 3 requests an hour per address and 100 a day for all visitors, counted only for requests that pass validation. A hidden `website` field catches bots: a request that fills it in is answered as sent and dropped. `Lead::parse` validates both the form and the agent's tool input; `LeadError` words the problem for the model or for the visitor.
 
 ## Firestore Data Model
 
