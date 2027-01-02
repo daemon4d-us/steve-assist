@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/steve-landing"]
+
 [package]
 name = "steve-assist"
 version = "0.1.0"

@@ -11,7 +11,7 @@ Rust AI voice bot ("Steve") that answers inbound phone calls via Twilio, transcr
 ```bash
 cargo build          # Build the project
 cargo run            # Run the server (requires .env with API keys)
-cargo test           # Run all tests
+cargo test           # Run Steve's tests (--workspace adds the landing service's)
 cargo test <name>    # Run a single test by name
 cargo clippy         # Lint
 cargo fmt            # Format code
@@ -82,11 +82,30 @@ Rules in `services/turn_taking.rs` (`decide`, a pure function with unit tests); 
 - **Backchannels** ("uh-huh", "okay", "got it", `is_backchannel`) said over Steve neither interrupt nor get an answer, unless the turn grows into a real sentence. Said after Steve has finished, they are ordinary answers.
 - **One reply at a time:** a reply is added to the history only when it starts playing. A turn has three phases (`TURN_THINKING`, `TURN_SPEAKING`, `TURN_CANCELLED`); if the caller finishes another turn while one is still thinking, it is cancelled and the caller's two turns are joined into one user message (`push_user_text`) and answered once. Cancellation is checked only before model calls and before tools run, so a tool is never cut off and the history never holds a tool call without its result. A reply that is ready while the caller is mid-turn waits (up to 8 s) instead of talking over them.
 
-## Evaluation Mode (benchmarks)
+## Evaluation Mode (benchmarks and the landing service)
 
-`services/eval_mode.rs`: a stream authorized by an organization API token (never a Twilio `streamToken`) may carry an `eval` custom parameter (JSON: `systemPrompt`, `currentDateTime`, `tools`, optional `greeting` and `model`). Steve then builds its prompt with `assistant::build_eval_prompt`, offers the scenario's tools plus `end_call`, sends each tool call to the client as a `tool_call` event and waits for its `tool_result`, reports `transcript` and `assistant_text` events, and writes nothing to Firestore (no metering, summary or memories). The EVA-Bench harness in `eval/eva-bench/` uses it; `steve-eval-token` issues its API token.
+`services/eval_mode.rs`: a stream authorized by an organization API token (never a Twilio `streamToken`) may carry an `eval` custom parameter (JSON: `systemPrompt`, `currentDateTime`, `tools`, optional `greeting`, `model`, `voiceId` and `confirmEndCall`). Steve then builds its prompt with `assistant::build_eval_prompt`, offers the scenario's tools plus `end_call`, sends each tool call to the client as a `tool_call` event and waits for its `tool_result`, reports `transcript` and `assistant_text` events, and writes nothing to Firestore (no metering, summary or memories). The EVA-Bench harness in `eval/eva-bench/` uses it; `steve-eval-token` issues its API token (`--name <id>` for a separately revocable one).
+
+Two things let a client steer a call, and the landing service is built on them:
+
+- A `say` event (`text`, optional `interrupt: false`, `endCall: true`) makes Steve speak the client's line as its own reply (`say_as_turn`): it enters the history and can be interrupted. By default it takes the floor like a barge-in; with `interrupt: false` it waits until Steve has finished speaking; with `endCall` the call ends once it has played. Ignored outside evaluation mode.
+- With `record`, the call is kept in the organization's call log: `call_sessions/{call_sid}` under the `callerPhone` the client gave, its messages and an end-of-call summary. Still no caller profile, memories or metering. The landing service sets it (`DEMO_RECORD_CALLS`, on by default), so demo calls show up in the dashboard of the organization whose API token it uses, as "Demo: <business>".
+- With `confirmEndCall`, Steve asks before hanging up (`EvalBridge::may_end_call`): an `end_call` tool call carrying the reply, answered with `{"allow": false}` to keep the call going. No answer within 3 s means yes.
+
+## Landing Service (`crates/steve-landing`)
+
+The repository is a Cargo workspace: the root package is Steve, `crates/steve-landing` is a second service that owns everything the landing page talks to. It shares no code with Steve and is built into its own image (`Dockerfile.landing`).
+
+- `POST /demo/session` and `POST /demo/onboarding` (`handlers.rs`) are what they were in Steve. `GET /demo/stream` (`relay.rs`) is the demo call: the browser's media stream on one side, an evaluation call on Steve's `/media-stream` on the other (`STEVE_STREAM_URL`, `STEVE_API_TOKEN`).
+- **Nothing the browser sends reaches Steve except audio and mark echoes.** The scenario, the tool results and every `say` are the service's own; the relay drops everything else, including a page's own `say` or `tool_result`.
+- The service, not Steve, runs a demo call's clock and limits (`demo.rs`, `DemoGuard`), answers the canned tools, and guarantees the onboarding offer: it vetoes an early hang-up (`confirmEndCall`) and sends the offer or the goodbye as `say` events.
+- `leads.rs`: `LeadMailer` emails a request and, with a `LeadStore`, records it. `FirestoreLeads` writes `leads/{auto_id}` (name, email, phone, company, business_type, source, demo_business, call_id, emailed, status, created_at) when `GCP_PROJECT_ID` is set. A request is recorded even when its email failed (`emailed: false`). This is where leads tracking grows.
+- Tests: `cargo test -p steve-landing` (the relay runs against a pretend Steve and a pretend page). `cargo test` at the root tests Steve only; `cargo test --workspace` both.
+- Steve still contains its own copy of the demo (`services/demo.rs`, `services/leads.rs`, `handlers/demo.rs`, the `Demo` token and the demo branches of `media_stream.rs`). Production no longer routes to it once `/demo/*` goes to the landing service; it is to be removed after that is verified. Until then a change to the demo belongs in `crates/steve-landing`.
 
 ## Public Demo (landing page)
+
+What follows describes the demo as both copies implement it; the one that serves production is the landing service above.
 
 Visitors of the landing page (`landing/public/index.html`, Firebase Hosting, `pickupofficer.ai`) can talk to the agent from the browser without an account. Off unless `DEMO_ORIGINS` lists the pages allowed to use it.
 

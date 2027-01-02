@@ -12,12 +12,14 @@ single Nebius VM that `deploy/nebius/` describes.
   separate repository `daemon4d-us/content-generative-infra`, checked out next
   to this one at `~/develop/content-generative-infra`. This repository holds
   the application code and Dockerfiles only.
-- Namespace `steve`: Deployment `steve` (the backend, port 8080) and
-  Deployment `frontend` (the dashboard, nginx on port 80). Both run on the
+- Namespace `steve`: Deployment `steve` (the backend, port 8080), Deployment
+  `landing` (the landing service of `crates/steve-landing`, port 8081) and
+  Deployment `frontend` (the dashboard, nginx on port 80). All run on the
   cluster's single always-on CPU node (4 vCPU, 16 GB).
 - TLS and routing: one shared Caddy in namespace `edge`, behind a load
   balancer with the reserved IP `204.12.170.107`. The routes are the same as
-  in `deploy/nebius/Caddyfile`: the phone domain goes to the backend; the
+  in `deploy/nebius/Caddyfile`, plus one: the phone domain goes to the
+  backend, except `/demo/*`, which goes to the landing service; the
   dashboard domain goes to the frontend, except `/auth/google/*`, which goes
   to the backend.
 - Domains are unchanged: `steve-nb.creativecaptains.com` (Twilio webhooks and
@@ -30,9 +32,9 @@ single Nebius VM that `deploy/nebius/` describes.
 From the infra repository:
 
 ```bash
-infra/k8s/steve.sh build     # builds both images from this repo's HEAD and pushes them
+infra/k8s/steve.sh build     # builds the three images from this repo's HEAD and pushes them
 infra/k8s/steve.sh deploy    # updates secrets and Deployments, waits for the rollout
-infra/k8s/steve.sh status    # pods, and a probe of both public endpoints
+infra/k8s/steve.sh status    # pods, and a probe of the public endpoints
 ```
 
 - Images are tagged with this repository's short commit hash, so `build`
@@ -42,6 +44,19 @@ infra/k8s/steve.sh status    # pods, and a probe of both public endpoints
   `steve-env`; it is the container's whole environment. The Firestore key
   (`steve-assist-*.json` in the repository root) becomes the Secret
   `steve-gcp`, mounted at `/run/secrets/gcp/gcp-sa.json`.
+- The landing service gets its own Secret, `steve-landing-env`: only the
+  `SMTP_*`, `LEADS_*`, `DEMO_*`, `STEVE_API_TOKEN` and `GCP_PROJECT_ID` lines
+  of `.env.prod`. `deploy` refuses to run without `STEVE_API_TOKEN`, the
+  organization API token the service opens its calls on the backend with:
+  `cargo run --bin steve-eval-token -- --org <org-id> --name landing`, run
+  with the production environment. Revoking `api_tokens/landing` in that
+  organization turns the demo off.
+- The landing service runs as one replica and is recreated, not rolled: its
+  limits are in memory. A deploy that changes it ends demo calls in progress
+  and resets the limits.
+- The landing page itself is Firebase Hosting: `firebase deploy --only
+  hosting:pickupofficer` in `landing/`. It talks to the phone domain's
+  `/demo/*`, so deploy the cluster first when both change.
 - The domains are taken from `.env.prod`: `SERVER_HOST` is the phone domain,
   `DASHBOARD_ORIGIN` the dashboard's. `GOOGLE_OAUTH_CLIENT_ID` and
   `https://<SERVER_HOST>` are baked into the frontend bundle at build time, so

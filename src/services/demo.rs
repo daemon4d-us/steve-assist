@@ -208,6 +208,9 @@ impl DemoRole {
             tools,
             greeting: Some(self.greeting.to_string()),
             model: None,
+            voice_id: None,
+            confirm_end_call: false,
+            record: false,
         }
     }
 

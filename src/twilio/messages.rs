@@ -35,8 +35,25 @@ pub enum TwilioInbound {
         #[serde(default)]
         result: serde_json::Value,
     },
+    /// Evaluation mode only: the harness has Steve speak a line as its own
+    /// reply (`services/eval_mode.rs`).
+    #[serde(rename = "say")]
+    Say {
+        text: String,
+        /// Cut short what Steve is saying or preparing (the default), or wait
+        /// until it has finished speaking.
+        #[serde(default = "yes")]
+        interrupt: bool,
+        /// End the call once the line has played.
+        #[serde(default, rename = "endCall")]
+        end_call: bool,
+    },
     #[serde(other)]
     Unknown,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
