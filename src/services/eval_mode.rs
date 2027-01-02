@@ -14,7 +14,16 @@
 //!   the same WebSocket and waiting for the harness's `tool_result`;
 //! - reports what it heard and what it said as `transcript` and
 //!   `assistant_text` events, so the harness gets exact text;
-//! - writes nothing to Firestore and meters no call minutes.
+//! - speaks a line of the harness's as its own reply when sent a `say` event
+//!   (`text`, and optionally `interrupt: false` to wait until Steve has
+//!   finished speaking, or `endCall: true` to hang up after the line);
+//! - with `confirmEndCall` in the scenario, asks the harness before it hangs
+//!   up: an `end_call` tool call whose result `{"allow": false}` keeps the
+//!   call going;
+//! - writes nothing to Firestore and meters no call minutes, unless the
+//!   scenario says `record`: then the call's session, messages and summary
+//!   go to the organization's call log like a phone call's (and still no
+//!   caller profile, no memories, no metering).
 //!
 //! The public demo on the landing page (`services/demo.rs`) is a variant: the
 //! scenario is one of the server's own and its tools are answered in-process,
@@ -42,6 +51,10 @@ pub const EVAL_PARAM: &str = "eval";
 
 /// How long Steve waits for the harness to answer a tool call.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long Steve waits for the harness to say whether the call may end. The
+/// caller hears nothing meanwhile, so it is short, and no answer means yes.
+const END_CALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub type WsSink = Arc<Mutex<SplitSink<WebSocket, Message>>>;
 
@@ -74,6 +87,17 @@ pub struct EvalSession {
     /// Must be one the server's `LLM_PROVIDER` serves.
     #[serde(default)]
     pub model: Option<String>,
+    /// ElevenLabs voice for the call, overriding the agent profile's.
+    #[serde(default)]
+    pub voice_id: Option<String>,
+    /// Ask the harness before hanging up (see [`EvalBridge::may_end_call`]).
+    #[serde(default)]
+    pub confirm_end_call: bool,
+    /// Keep the call in the organization's call log: its session, messages
+    /// and summary, under the `callerPhone` the harness gave. Still no
+    /// caller profile, memories or metering.
+    #[serde(default)]
+    pub record: bool,
 }
 
 impl EvalSession {
@@ -154,6 +178,11 @@ impl EvalBridge {
         }
     }
 
+    /// Whether this call is kept in the organization's call log.
+    pub fn records(&self) -> bool {
+        self.demo.is_none() && self.session.record
+    }
+
     /// Send one event to the harness. Failures are logged, never fatal.
     pub async fn emit(sink: &WsSink, stream_sid: &str, event: &str, body: Value) {
         let mut msg = json!({ "event": event, "streamSid": stream_sid });
@@ -206,6 +235,36 @@ impl EvalBridge {
         }
     }
 
+    /// Steve is about to end the call with `reply`. A harness that asked for
+    /// it (`confirmEndCall`) is sent an `end_call` tool call carrying the
+    /// reply and may answer `{"allow": false}` to keep the call going; it can
+    /// then have Steve say something with a `say` event. No answer in time,
+    /// or any other answer, lets the call end.
+    pub async fn may_end_call(&self, sink: &WsSink, stream_sid: &str, reply: &str) -> bool {
+        if self.demo.is_some() || !self.session.confirm_end_call {
+            return true;
+        }
+        let id = format!("end-{}", crate::services::db::random_hex(6));
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id.clone(), tx);
+        Self::emit(
+            sink,
+            stream_sid,
+            "tool_call",
+            json!({ "toolCall": { "id": id, "name": crate::services::call_control::END_CALL_TOOL, "arguments": { "reply": reply } } }),
+        )
+        .await;
+        match tokio::time::timeout(END_CALL_TIMEOUT, rx).await {
+            Ok(Ok(result)) => result["allow"] != json!(false),
+            Ok(Err(_)) => true,
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                tracing::warn!("No answer to the end_call request in time; ending the call");
+                true
+            }
+        }
+    }
+
     /// Deliver a `tool_result` the harness sent. Unknown ids are ignored.
     pub async fn resolve(&self, id: &str, result: Value) {
         if let Some(tx) = self.pending.lock().await.remove(id) {
@@ -243,6 +302,26 @@ mod tests {
         let tools = s.llm_tools();
         assert_eq!(tools[0].name, "get_reservation");
         assert_eq!(tools[0].input_schema["required"][0], "confirmation_number");
+    }
+
+    /// The scenario as the landing service writes it (its `Scenario` in
+    /// `crates/steve-landing/src/demo.rs`): the two must agree on the names.
+    #[test]
+    fn the_landing_services_scenario_is_understood() {
+        let scenario = r#"{"systemPrompt":"You are Jordan.","currentDateTime":"Friday, January 1, 2027, 4:00 PM PST",
+            "tools":[{"name":"check_visit_windows","description":"List windows","inputSchema":{"type":"object","properties":{"date":{"type":"string"}},"required":["date"]}}],
+            "greeting":"Curbside Auto Repair, this is Jordan.","voiceId":"voice-123","confirmEndCall":true,"record":true}"#;
+        let s = from_params(&params(&[("token", "t"), ("eval", scenario)]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.voice_id.as_deref(), Some("voice-123"));
+        assert!(s.confirm_end_call && s.record);
+        assert_eq!(s.llm_tools()[0].input_schema["required"][0], "date");
+        // A harness that says nothing about them gets neither.
+        let s = from_params(&params(&[("token", "t"), ("eval", EVAL)]))
+            .unwrap()
+            .unwrap();
+        assert!(!s.confirm_end_call && !s.record && s.voice_id.is_none());
     }
 
     #[test]

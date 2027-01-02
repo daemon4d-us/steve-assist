@@ -1,8 +1,10 @@
 FROM rust:1-bookworm AS builder
 
 WORKDIR /app
+# The whole workspace: cargo needs every member's manifest and sources.
 COPY Cargo.toml Cargo.lock ./
 COPY src/ src/
+COPY crates/ crates/
 
 RUN cargo build --release --bin steve-assist
 

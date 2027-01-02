@@ -1,0 +1,23 @@
+# The landing service (crates/steve-landing): demo calls and onboarding
+# requests. Built from the repository root, like the main Dockerfile:
+#   docker build -f Dockerfile.landing -t steve-landing .
+FROM rust:1-bookworm AS builder
+
+WORKDIR /app
+# The whole workspace: cargo needs every member's manifest and sources.
+COPY Cargo.toml Cargo.lock ./
+COPY src/ src/
+COPY crates/ crates/
+
+RUN cargo build --release -p steve-landing
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /app/target/release/steve-landing /usr/local/bin/steve-landing
+
+WORKDIR /app
+EXPOSE 8081
+
+ENTRYPOINT ["steve-landing"]

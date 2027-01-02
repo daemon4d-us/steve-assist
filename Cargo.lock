@@ -2599,6 +2599,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "steve-landing"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "dotenvy",
+ "firestore",
+ "futures-util",
+ "lettre",
+ "rand 0.8.5",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "struct-path"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
