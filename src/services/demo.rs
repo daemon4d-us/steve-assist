@@ -105,6 +105,28 @@ pub const ROLES: &[DemoRole] = &[
             - If the caller smells gas, tell them to leave the building and call the gas company or 911. Do not book that as a plumbing visit.",
     },
     DemoRole {
+        id: "mechanic",
+        business: "Curbside Auto Repair",
+        agent_name: "Jordan",
+        greeting: "Curbside Auto Repair, this is Jordan. What's the car doing?",
+        instructions: "You are Jordan, who answers the phone at Curbside Auto Repair, a mobile mechanic service: the mechanic drives to the customer's home or workplace and fixes the car there.\n\
+            \n\
+            About the company:\n\
+            - Visits Monday to Saturday in two-hour arrival windows between 8 AM and 6 PM. No visits on Sunday.\n\
+            - The call-out fee is 79 dollars, which covers the diagnosis and is credited toward the repair. The mechanic quotes the repair on site before starting.\n\
+            - Fixed prices: a synthetic oil change is 95 dollars, and a battery replacement starts at 189 dollars installed. Everything else is quoted on site.\n\
+            - Work done on site: batteries, starters and alternators, brakes, oil changes, belts and hoses, spark plugs, check-engine diagnostics and pre-purchase inspections.\n\
+            - Not done on site: transmission and internal engine work, body work, tires and alignment. Say that a repair shop is the right place for those.\n\
+            - The car has to be parked somewhere safe and legal to work on: a driveway, a parking lot or a quiet street. The company does not tow.\n\
+            \n\
+            What you do on a call:\n\
+            - Find out what the car is doing, whether it starts and drives, and the year, make and model.\n\
+            - Look up open arrival windows with check_visit_windows and offer one or two. To book, you need the caller's name, the address where the car is parked, a callback number and the vehicle; then call book_visit and read back the day, the window and the confirmation code.\n\
+            - If the brakes feel soft or grind, the engine is overheating or the check-engine light is flashing, tell the caller not to drive the car and offer the earliest window.\n\
+            - If the car is stopped in traffic or on a highway shoulder, tell the caller to turn on the hazard lights, get to a safe place away from the road and call roadside assistance or 911. Do not book that as a visit; offer one for after the car has been moved.\n\
+            - You are not the mechanic: you may say what a symptom commonly points to, but the mechanic confirms it on site. Never quote a repair price beyond the fixed prices above.",
+    },
+    DemoRole {
         id: "restaurant",
         business: "Olive & Ember",
         agent_name: "Maya",
@@ -216,6 +238,36 @@ impl DemoRole {
                     ],
                 ),
             ],
+            "mechanic" => vec![
+                tool(
+                    "check_visit_windows",
+                    "List the open two-hour arrival windows on one day.",
+                    json!({ "date": date }),
+                    &["date"],
+                ),
+                tool(
+                    "book_visit",
+                    "Book a mechanic's visit in a window check_visit_windows listed as open.",
+                    json!({
+                        "date": date,
+                        "window_start": { "type": "string", "description": "Start of the arrival window, e.g. 10:00 AM" },
+                        "customer_name": { "type": "string" },
+                        "address": { "type": "string", "description": "Where the car is parked" },
+                        "phone": { "type": "string", "description": "Callback number" },
+                        "vehicle": { "type": "string", "description": "Year, make and model" },
+                        "problem": { "type": "string", "description": "What is wrong, in a few words" },
+                    }),
+                    &[
+                        "date",
+                        "window_start",
+                        "customer_name",
+                        "address",
+                        "phone",
+                        "vehicle",
+                        "problem",
+                    ],
+                ),
+            ],
             _ => vec![
                 tool(
                     "check_table",
@@ -271,6 +323,12 @@ impl DemoRole {
                     return Vec::new();
                 }
                 vec![t(8, 0), t(10, 0), t(13, 0), t(15, 0)]
+            }
+            "mechanic" => {
+                if weekday == Weekday::Sun {
+                    return Vec::new();
+                }
+                vec![t(8, 0), t(10, 0), t(12, 0), t(14, 0), t(16, 0)]
             }
             _ => {
                 let seatings: Vec<NaiveTime> =
@@ -346,7 +404,7 @@ impl DemoCall {
                 if open.is_empty() {
                     return json!({ "date": day, "open": [], "note": "Nothing is open on this day. Offer another day." });
                 }
-                let windows = self.role.id == "plumbing";
+                let windows = matches!(self.role.id, "plumbing" | "mechanic");
                 let slots: Vec<String> = open
                     .iter()
                     .map(|t| {
@@ -1088,6 +1146,39 @@ mod tests {
             monday(),
             "book_visit",
             &json!({ "date": "2026-06-08", "window_start": start, "customer_name": "Lee", "address": "1 Oak St", "phone": "555-0100", "problem": "leak" }),
+        );
+        assert_eq!(booked["booked"], true, "{booked}");
+        assert_eq!(booked["time"], window);
+        let sun = c.run_tool_on(
+            monday(),
+            "check_visit_windows",
+            &json!({ "date": "2026-06-14" }),
+        );
+        assert!(sun["open"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_mechanic_visit_is_booked_in_windows_with_the_vehicle() {
+        let c = call("mechanic");
+        let tools = c.role.tools();
+        assert!(
+            tools[1].input_schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("vehicle"))
+        );
+        let open = c.run_tool_on(
+            monday(),
+            "check_visit_windows",
+            &json!({ "date": "2026-06-08" }),
+        );
+        let window = open["open"][0].as_str().unwrap();
+        assert!(window.contains(" to "), "{window}");
+        let start = window.split(" to ").next().unwrap();
+        let booked = c.run_tool_on(
+            monday(),
+            "book_visit",
+            &json!({ "date": "2026-06-08", "window_start": start, "customer_name": "Lee", "address": "1 Oak St", "phone": "555-0100", "vehicle": "2015 Honda Civic", "problem": "won't start" }),
         );
         assert_eq!(booked["booked"], true, "{booked}");
         assert_eq!(booked["time"], window);
