@@ -56,3 +56,4 @@ chrono-tz = "0.9"
 url = "2"
 tower-http = { version = "0.6", features = ["cors"] }
 zbus = { version = "4", default-features = false, features = ["tokio"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "hostname", "tokio1-native-tls"] }

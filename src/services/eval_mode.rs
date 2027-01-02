@@ -148,7 +148,7 @@ impl EvalBridge {
     /// The bridge of a demo call in `call`'s role.
     pub fn for_demo(call: Arc<DemoCall>) -> Self {
         Self {
-            session: call.role.session(),
+            session: call.session(),
             demo: Some(call),
             pending: Mutex::new(HashMap::new()),
         }
@@ -185,7 +185,7 @@ impl EvalBridge {
                 json!({ "name": call.name }),
             )
             .await;
-            return demo.run_tool(&call.name, &call.input);
+            return demo.run_tool(&call.name, &call.input).await;
         }
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(call.id.clone(), tx);

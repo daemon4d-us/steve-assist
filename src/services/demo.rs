@@ -8,6 +8,10 @@
 //! a demo call reads and writes nothing in Firestore and is not metered
 //! against any organization.
 //!
+//! When the server can send email (`services/leads.rs`), the agent closes
+//! each call by offering an onboarding call with the team; see
+//! [`Onboarding`]. A call then gets extra time past its limit for that.
+//!
 //! Because the endpoint is public and every call spends speech-to-text, model
 //! and text-to-speech money, [`DemoGuard`] limits it: a hard cap on the length
 //! of one call, a number of calls and of seconds per IP address, a number of
@@ -20,6 +24,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +34,7 @@ use serde_json::{Value, json};
 
 use crate::services::db::AgentProfile;
 use crate::services::eval_mode::{EvalSession, EvalTool};
+use crate::services::leads::{Lead, LeadMailer, TEAM_ADDRESS};
 
 /// The custom parameter of the `start` event that carries the demo token.
 pub const TOKEN_PARAM: &str = "demoToken";
@@ -44,6 +50,33 @@ pub const PLACEHOLDER_ORG: &str = "_demo";
 /// Spoken when a call reaches its time limit.
 pub const TIME_LIMIT_FAREWELL: &str =
     "That's all the time we have for this demo call. Thanks for trying it out, and goodbye!";
+
+/// Spoken instead when the time ran out during the onboarding offer.
+pub const TIME_LIMIT_FAREWELL_ONBOARDING: &str = "That's all the time we have for this call. To get set up, write to us at hello at creative captains dot com. Thanks for trying it out, and goodbye!";
+
+/// The tool that sends a visitor's details to the team.
+pub const ONBOARDING_TOOL: &str = "request_onboarding_call";
+
+/// Spoken when a call reaches its time limit, or the agent says goodbye,
+/// before the agent has made the onboarding offer. It enters the history
+/// like any reply, so the model carries on from it.
+pub const ONBOARDING_HANDOFF: &str = "That's the end of the demo, so let me step out of the role. If you'd like an agent like me answering the phone for your own business, I can book an onboarding call with our team, to set up your account with a real phone number. Would you like that?";
+
+/// The word the agent's own offer is recognized by ([`DemoCall::note_reply`]);
+/// the instructions below make the model say it.
+const OFFER_MARKER: &str = "onboarding";
+
+/// Added to every role's instructions when onboarding calls are offered.
+const ONBOARDING_INSTRUCTIONS: &str = "\n\nBefore the call ends, offer an onboarding call. This is the one thing you do outside the role:\n\
+    - When the caller's business with you is finished (the point where you would otherwise say goodbye), do not end the call yet. Say that this was the demo, and ask whether they would like to book an onboarding call with the team, to create an account with a real phone number for their own business. Use the words \"onboarding call\". Ask once; never push.\n\
+    - If the caller asks at any point how to get an agent like you for their business, make the same offer right away.\n\
+    - If they say yes, collect these, one question at a time: their name, an email address or a phone number where the team can reach them (one of the two is enough), the name of their company, and what type of business it is. Do not reuse details they made up for the role-play; ask for the real ones.\n\
+    - Read an email address back letter by letter, or a phone number digit by digit, and get a yes before you go on.\n\
+    - Then call request_onboarding_call. When it reports the request as sent, say that the team will be in touch to schedule the call, say goodbye and end the call. If it asks for something, ask the caller for it and call it again. If it could not be sent, apologize and ask them to write to hello at creative captains dot com.\n\
+    - If they say no, thank them for trying the demo, say goodbye and end the call.";
+
+/// Requests one call may send: the first, and one correction.
+const MAX_REQUESTS_PER_CALL: u32 = 2;
 
 /// All demo businesses share one clock.
 const DEMO_TIMEZONE: chrono_tz::Tz = chrono_tz::America::Los_Angeles;
@@ -151,16 +184,28 @@ pub fn role(id: &str) -> Option<&'static DemoRole> {
 }
 
 impl DemoRole {
-    /// The scenario of a call in this role, in the form evaluation mode takes.
-    pub fn session(&self) -> EvalSession {
+    /// The scenario of a call in this role, in the form evaluation mode
+    /// takes. With `onboarding`, the agent also offers an onboarding call
+    /// before the call ends and has the tool that requests one.
+    pub fn session(&self, onboarding: bool) -> EvalSession {
         let now = chrono::Utc::now().with_timezone(&DEMO_TIMEZONE);
+        let mut tools = self.tools();
+        if onboarding {
+            tools.push(onboarding_tool());
+        }
         EvalSession {
             system_prompt: format!(
-                "{}\n\nThis is a demonstration call: the caller is trying out an AI phone agent from a web page, and {} is a made-up business. Play the role fully and naturally. If the caller asks, say plainly that you are an AI agent and that this is a demo. Do not ask for card numbers or other sensitive details.",
-                self.instructions, self.business
+                "{}\n\nThis is a demonstration call: the caller is trying out an AI phone agent from a web page, and {} is a made-up business. Play the role fully and naturally. If the caller asks, say plainly that you are an AI agent and that this is a demo. Do not ask for card numbers or other sensitive details.{}",
+                self.instructions,
+                self.business,
+                if onboarding {
+                    ONBOARDING_INSTRUCTIONS
+                } else {
+                    ""
+                }
             ),
             current_date_time: now.format("%A, %B %-d, %Y, %-I:%M %p %Z").to_string(),
-            tools: self.tools(),
+            tools,
             greeting: Some(self.greeting.to_string()),
             model: None,
         }
@@ -373,17 +418,185 @@ pub struct DemoCall {
     pub role: &'static DemoRole,
     booked: Mutex<Vec<(NaiveDate, NaiveTime)>>,
     lease: Mutex<Option<DemoLease>>,
+    /// Set when onboarding calls are offered on this call.
+    onboarding: Option<Onboarding>,
+}
+
+/// The onboarding offer of one call: where a request is sent, how much extra
+/// time the offer may take, and how far it has got.
+struct Onboarding {
+    mailer: Arc<LeadMailer>,
+    /// Time the call gets past its limit to finish the offer.
+    extra: Duration,
+    /// When the offer was made, by the model or by the time-limit handoff.
+    offered_at: Mutex<Option<Instant>>,
+    /// Requests sent to the team during this call.
+    sent: AtomicU32,
+}
+
+/// What a call does when it reaches its time limit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AtTimeLimit {
+    /// Say goodbye and end the call.
+    End,
+    /// Make the onboarding offer ([`ONBOARDING_HANDOFF`]); the call may go
+    /// on this long for it.
+    Offer(Duration),
+    /// The offer is already under way; the call may go on this long.
+    Extend(Duration),
+}
+
+/// What happens when the agent wants to end a call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BeforeHangUp {
+    /// The call may end.
+    Allow,
+    /// The reply that would end the call is itself the onboarding offer:
+    /// stay on the line for the answer.
+    Hold,
+    /// The caller has not heard the offer: stay on the line and make it
+    /// ([`ONBOARDING_HANDOFF`]) once the reply has played.
+    OfferFirst,
+}
+
+fn onboarding_tool() -> EvalTool {
+    EvalTool {
+        name: ONBOARDING_TOOL.to_string(),
+        description: "Send the caller's details to the team, who will schedule an onboarding call to set up an account and a real phone number for the caller's business. Call it only after the caller has agreed and confirmed their contact details.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "The caller's real name" },
+                "email": { "type": "string", "description": "Email address, written normally (name@example.com). Leave out if they gave a phone number instead" },
+                "phone": { "type": "string", "description": "Phone number with area code. Leave out if they gave an email address instead" },
+                "company": { "type": "string", "description": "Name of the caller's company" },
+                "business_type": { "type": "string", "description": "What kind of business it is, e.g. dental practice, plumber, restaurant" },
+            },
+            "required": ["name", "company", "business_type"],
+        }),
+    }
 }
 
 impl DemoCall {
+    /// The call's scenario: its role's, plus the onboarding offer when the
+    /// server can send the request.
+    pub fn session(&self) -> EvalSession {
+        self.role.session(self.onboarding.is_some())
+    }
+
+    /// The agent said `text`. Notes when it makes the onboarding offer, so
+    /// the time limit does not repeat it.
+    pub fn note_reply(&self, text: &str, now: Instant) {
+        if let Some(o) = &self.onboarding
+            && text.to_lowercase().contains(OFFER_MARKER)
+        {
+            o.offered_at
+                .lock()
+                .expect("demo offer lock")
+                .get_or_insert(now);
+        }
+    }
+
+    /// The agent is about to end the call with `reply`. A call on which
+    /// onboarding is offered does not end before the caller has heard the
+    /// offer, whatever the model decided.
+    pub fn before_hang_up(&self, reply: &str, now: Instant) -> BeforeHangUp {
+        let Some(o) = &self.onboarding else {
+            return BeforeHangUp::Allow;
+        };
+        let mut offered_at = o.offered_at.lock().expect("demo offer lock");
+        if offered_at.is_some() {
+            return BeforeHangUp::Allow;
+        }
+        *offered_at = Some(now);
+        if reply.to_lowercase().contains(OFFER_MARKER) {
+            BeforeHangUp::Hold
+        } else {
+            BeforeHangUp::OfferFirst
+        }
+    }
+
+    /// Whether the caller has heard the onboarding offer.
+    pub fn onboarding_offered(&self) -> bool {
+        self.onboarding
+            .as_ref()
+            .is_some_and(|o| o.offered_at.lock().expect("demo offer lock").is_some())
+    }
+
+    /// Whether a request for an onboarding call was sent during this call.
+    pub fn onboarding_requested(&self) -> bool {
+        self.onboarding
+            .as_ref()
+            .is_some_and(|o| o.sent.load(Ordering::SeqCst) > 0)
+    }
+
+    /// The call has reached its time limit at `now`. A call that has not
+    /// heard the offer yet gets it, and the extra time to answer; one that is
+    /// in the middle of it gets what is left of that time, counted from when
+    /// the offer was made.
+    pub fn at_time_limit(&self, now: Instant) -> AtTimeLimit {
+        let Some(o) = &self.onboarding else {
+            return AtTimeLimit::End;
+        };
+        if o.extra.is_zero() || o.sent.load(Ordering::SeqCst) > 0 {
+            return AtTimeLimit::End;
+        }
+        let mut offered_at = o.offered_at.lock().expect("demo offer lock");
+        match *offered_at {
+            None => {
+                *offered_at = Some(now);
+                AtTimeLimit::Offer(o.extra)
+            }
+            Some(at) => match (at + o.extra).saturating_duration_since(now) {
+                left if left.is_zero() => AtTimeLimit::End,
+                left => AtTimeLimit::Extend(left),
+            },
+        }
+    }
+
+    /// The `request_onboarding_call` tool: check what the caller gave and
+    /// email it to the team. The caller hears "sent" only once the mail
+    /// server has taken the message.
+    async fn request_onboarding(&self, input: &Value) -> Value {
+        let Some(o) = &self.onboarding else {
+            return json!({ "error": format!("unknown tool {ONBOARDING_TOOL}") });
+        };
+        let lead = match Lead::from_tool_input(input) {
+            Ok(lead) => lead,
+            Err(ask) => return json!({ "sent": false, "ask_the_caller": ask }),
+        };
+        if o.sent.load(Ordering::SeqCst) >= MAX_REQUESTS_PER_CALL {
+            return json!({ "sent": true, "note": "The request was already sent. Say goodbye and end the call." });
+        }
+        let source = format!("Demo: {} (call DEMO{})", self.role.business, self.id);
+        match o.mailer.send(&lead, &source).await {
+            Ok(()) => {
+                o.sent.fetch_add(1, Ordering::SeqCst);
+                tracing::info!("Onboarding request of demo call {} sent", self.id);
+                json!({ "sent": true, "note": "The team has the request and will get in touch to schedule the onboarding call." })
+            }
+            Err(e) => {
+                // The email is the only record, so keep the request in the log.
+                tracing::error!(
+                    "Onboarding request of demo call {} was NOT sent ({e}): {lead:?}",
+                    self.id
+                );
+                json!({ "sent": false, "error": format!("The request could not be sent. Apologize and ask the caller to write to {TEAM_ADDRESS}.") })
+            }
+        }
+    }
+
     /// The call is over: free its place and count its length against the
     /// limits. Safe to call more than once; dropping the call does the same.
     pub fn finish(&self) {
         self.lease.lock().expect("demo lease lock").take();
     }
 
-    /// Run one of the role's tools. The result is what the model reads.
-    pub fn run_tool(&self, name: &str, input: &Value) -> Value {
+    /// Run one of the call's tools. The result is what the model reads.
+    pub async fn run_tool(&self, name: &str, input: &Value) -> Value {
+        if name == ONBOARDING_TOOL {
+            return self.request_onboarding(input).await;
+        }
         let today = chrono::Utc::now()
             .with_timezone(&DEMO_TIMEZONE)
             .date_naive();
@@ -586,6 +799,9 @@ pub struct DemoLimits {
     /// saw to `X-Forwarded-For` (`DEMO_PROXY_HOPS`). 0 means the socket
     /// address is the visitor's.
     pub proxy_hops: usize,
+    /// Extra time a call gets past `max_call` for the onboarding offer
+    /// (`DEMO_ONBOARDING_SECONDS`). Only used when the offer is made at all.
+    pub onboarding: Duration,
 }
 
 impl Default for DemoLimits {
@@ -599,6 +815,7 @@ impl Default for DemoLimits {
             max_concurrent: 4,
             daily_seconds: 2 * 3600,
             proxy_hops: 1,
+            onboarding: Duration::from_secs(120),
         }
     }
 }
@@ -633,6 +850,7 @@ impl DemoLimits {
             max_concurrent: var("DEMO_MAX_CONCURRENT", d.max_concurrent),
             daily_seconds: var("DEMO_DAILY_SECONDS", d.daily_seconds),
             proxy_hops: var("DEMO_PROXY_HOPS", d.proxy_hops),
+            onboarding: Duration::from_secs(var("DEMO_ONBOARDING_SECONDS", d.onboarding.as_secs())),
         })
     }
 }
@@ -694,19 +912,37 @@ impl GuardState {
 /// Admission control for demo calls. One per server.
 pub struct DemoGuard {
     pub limits: DemoLimits,
+    /// Sends onboarding requests to the team. `None` (no `SMTP_HOST`) means
+    /// the agent makes no offer and calls end at `max_call`.
+    mailer: Option<Arc<LeadMailer>>,
     state: Mutex<GuardState>,
 }
 
 impl DemoGuard {
-    pub fn new(limits: DemoLimits) -> Arc<Self> {
+    pub fn new(limits: DemoLimits, mailer: Option<Arc<LeadMailer>>) -> Arc<Self> {
         Arc::new(Self {
             limits,
+            mailer,
             state: Mutex::new(GuardState::default()),
         })
     }
 
     pub fn from_env() -> Option<Arc<Self>> {
-        DemoLimits::from_env().map(Self::new)
+        let limits = DemoLimits::from_env()?;
+        let mailer = LeadMailer::from_env().map(Arc::new);
+        if mailer.is_none() {
+            tracing::info!("No SMTP_HOST: demo calls will not offer an onboarding call");
+        }
+        Some(Self::new(limits, mailer))
+    }
+
+    /// The longest one call can last: its limit, plus the time for the
+    /// onboarding offer when one is made.
+    pub fn longest_call(&self) -> Duration {
+        match &self.mailer {
+            Some(_) => self.limits.max_call + self.limits.onboarding,
+            None => self.limits.max_call,
+        }
     }
 
     /// Whether a page at this browser origin may use the demo.
@@ -764,7 +1000,7 @@ impl DemoGuard {
         // length, so it is counted in full against today's budget.
         let lines = s.active + s.pending.len();
         let spent: u64 = s.used.iter().map(|(_, secs)| secs).sum();
-        let committed = (lines as u64 + 1) * l.max_call.as_secs();
+        let committed = (lines as u64 + 1) * self.longest_call().as_secs();
         if spent + committed > l.daily_seconds {
             return Err(Denied::BudgetSpent);
         }
@@ -806,6 +1042,12 @@ impl DemoGuard {
                 ip: pending.ip,
                 started: now,
             })),
+            onboarding: self.mailer.clone().map(|mailer| Onboarding {
+                mailer,
+                extra: self.limits.onboarding,
+                offered_at: Mutex::new(None),
+                sent: AtomicU32::new(0),
+            }),
         })
     }
 
@@ -888,10 +1130,13 @@ mod tests {
     use super::*;
 
     fn guard(limits: DemoLimits) -> Arc<DemoGuard> {
-        DemoGuard::new(DemoLimits {
-            origins: vec!["https://example.test".into()],
-            ..limits
-        })
+        DemoGuard::new(
+            DemoLimits {
+                origins: vec!["https://example.test".into()],
+                ..limits
+            },
+            None,
+        )
     }
 
     fn dental() -> &'static DemoRole {
@@ -1063,6 +1308,189 @@ mod tests {
         assert_ne!(ip_key(a), ip_key(c));
         assert_eq!(ip_key("::ffff:1.2.3.4".parse().unwrap()), "1.2.3.4");
         assert_eq!(ip_key("1.2.3.4".parse().unwrap()), "1.2.3.4");
+    }
+
+    /// A call on which onboarding is offered, with a mail server that takes
+    /// one message and reports what it got.
+    async fn onboarding_call() -> (DemoCall, tokio::sync::oneshot::Receiver<String>) {
+        let (port, received) = crate::services::leads::fake_smtp::start().await;
+        let mailer = LeadMailer::unencrypted("127.0.0.1", port, "agent@example.test", TEAM_ADDRESS);
+        let g = DemoGuard::new(
+            DemoLimits {
+                origins: vec!["https://example.test".into()],
+                ..DemoLimits::default()
+            },
+            Some(Arc::new(mailer)),
+        );
+        let now = Instant::now();
+        let id = g.admit("1.1.1.1", role("mechanic").unwrap(), now).unwrap();
+        (g.begin(&id, now).unwrap(), received)
+    }
+
+    #[tokio::test]
+    async fn an_onboarding_request_is_emailed_to_the_team() {
+        let (c, received) = onboarding_call().await;
+        let session = c.session();
+        assert_eq!(session.tools.len(), 3);
+        assert!(session.system_prompt.contains("onboarding call"));
+
+        // Incomplete: the model is told what to ask for, nothing is sent.
+        let r = c
+            .run_tool(
+                ONBOARDING_TOOL,
+                &json!({ "name": "Ana Lopez", "company": "Lopez Auto" }),
+            )
+            .await;
+        assert_eq!(r["sent"], false, "{r}");
+        assert!(
+            r["ask_the_caller"]
+                .as_str()
+                .unwrap()
+                .contains("type of business")
+        );
+        assert!(!c.onboarding_requested());
+
+        let r = c
+            .run_tool(
+                ONBOARDING_TOOL,
+                &json!({ "name": "Ana Lopez", "email": "ana@lopezauto.com", "company": "Lopez Auto", "business_type": "mobile mechanic" }),
+            )
+            .await;
+        assert_eq!(r["sent"], true, "{r}");
+        assert!(c.onboarding_requested());
+
+        let mail = received.await.unwrap();
+        assert!(
+            mail.contains("RCPT TO:<hello@creativecaptains.com>"),
+            "{mail}"
+        );
+        assert!(mail.contains("Company: Lopez Auto"), "{mail}");
+        assert!(mail.contains("Type of business: mobile mechanic"), "{mail}");
+        assert!(mail.contains("Demo: Curbside Auto Repair"), "{mail}");
+        // Once the request is in, the time limit just ends the call.
+        assert_eq!(c.at_time_limit(Instant::now()), AtTimeLimit::End);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_be_sent_is_not_reported_as_sent() {
+        // Nothing listens on this port once the listener is dropped.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mailer = LeadMailer::unencrypted("127.0.0.1", dead, "a@example.test", TEAM_ADDRESS);
+        let g = DemoGuard::new(
+            DemoLimits {
+                origins: vec!["https://example.test".into()],
+                ..DemoLimits::default()
+            },
+            Some(Arc::new(mailer)),
+        );
+        let now = Instant::now();
+        let id = g.admit("1.1.1.1", dental(), now).unwrap();
+        let c = g.begin(&id, now).unwrap();
+        let r = c
+            .run_tool(
+                ONBOARDING_TOOL,
+                &json!({ "name": "Ana", "phone": "626 555 0100", "company": "Lopez Auto", "business_type": "mechanic" }),
+            )
+            .await;
+        assert_eq!(r["sent"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains(TEAM_ADDRESS));
+        assert!(!c.onboarding_requested());
+    }
+
+    #[tokio::test]
+    async fn the_time_limit_leaves_room_for_the_onboarding_offer() {
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+
+        // Not offered yet: the limit makes the offer and gives the full extra time.
+        let (c, _mail) = onboarding_call().await;
+        assert!(!c.onboarding_offered());
+        assert_eq!(
+            c.at_time_limit(t0 + secs(180)),
+            AtTimeLimit::Offer(secs(120))
+        );
+        assert!(c.onboarding_offered());
+
+        // The agent made the offer itself shortly before the limit: the call
+        // keeps what is left of the extra time, counted from the offer.
+        let (c, _mail) = onboarding_call().await;
+        c.note_reply("How can I help?", t0 + secs(5));
+        assert!(!c.onboarding_offered());
+        c.note_reply("Would you like to book an Onboarding call?", t0 + secs(150));
+        assert_eq!(
+            c.at_time_limit(t0 + secs(180)),
+            AtTimeLimit::Extend(secs(90))
+        );
+
+        // Offered and declined long ago: the limit is the limit.
+        let (c, _mail) = onboarding_call().await;
+        c.note_reply("an onboarding call?", t0 + secs(30));
+        assert_eq!(c.at_time_limit(t0 + secs(180)), AtTimeLimit::End);
+
+        // Without a mail server there is no offer and no extra time.
+        let plain = call("mechanic");
+        assert_eq!(plain.session().tools.len(), 2);
+        assert!(!plain.session().system_prompt.contains("onboarding"));
+        plain.note_reply("an onboarding call?", t0);
+        assert_eq!(plain.at_time_limit(t0 + secs(180)), AtTimeLimit::End);
+        let r = plain.run_tool(ONBOARDING_TOOL, &json!({})).await;
+        assert!(r["error"].is_string(), "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_call_does_not_end_before_the_offer_was_heard() {
+        let now = Instant::now();
+        // A goodbye before any offer: the offer follows it.
+        let (c, _mail) = onboarding_call().await;
+        assert_eq!(
+            c.before_hang_up("You're all set. Goodbye!", now),
+            BeforeHangUp::OfferFirst
+        );
+        // Only once: after the offer, a goodbye ends the call.
+        assert_eq!(
+            c.before_hang_up("No problem. Goodbye!", now),
+            BeforeHangUp::Allow
+        );
+
+        // The offer and the hang-up in one reply: wait for the answer.
+        let (c, _mail) = onboarding_call().await;
+        assert_eq!(
+            c.before_hang_up("Want to book an onboarding call? Bye!", now),
+            BeforeHangUp::Hold
+        );
+        assert_eq!(c.before_hang_up("Goodbye!", now), BeforeHangUp::Allow);
+
+        // Offered earlier in the call: the goodbye stands.
+        let (c, _mail) = onboarding_call().await;
+        c.note_reply("Would you like an onboarding call with the team?", now);
+        assert_eq!(
+            c.before_hang_up("Thanks, goodbye!", now),
+            BeforeHangUp::Allow
+        );
+
+        assert_eq!(
+            call("dental").before_hang_up("Goodbye!", now),
+            BeforeHangUp::Allow
+        );
+    }
+
+    #[test]
+    fn the_daily_budget_counts_the_onboarding_time() {
+        let limits = DemoLimits {
+            origins: vec!["https://example.test".into()],
+            daily_seconds: 400,
+            ..DemoLimits::default()
+        };
+        let mailer = LeadMailer::unencrypted("127.0.0.1", 1, "a@example.test", TEAM_ADDRESS);
+        let g = DemoGuard::new(limits, Some(Arc::new(mailer)));
+        assert_eq!(g.longest_call(), Duration::from_secs(300));
+        let t0 = Instant::now();
+        // One call may take 300 of the 400 seconds; a second would not fit.
+        let _a = g.admit("1.1.1.1", dental(), t0).unwrap();
+        assert_eq!(g.admit("2.2.2.2", dental(), t0), Err(Denied::BudgetSpent));
     }
 
     fn call(role_id: &str) -> DemoCall {
@@ -1249,7 +1677,7 @@ mod tests {
     #[test]
     fn every_role_has_a_scenario_with_tools_and_a_greeting() {
         for r in ROLES {
-            let s = r.session();
+            let s = r.session(false);
             assert!(s.system_prompt.contains(r.business));
             assert!(s.system_prompt.contains("demonstration call"));
             assert_eq!(s.greeting.as_deref(), Some(r.greeting));
